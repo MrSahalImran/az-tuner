@@ -10,7 +10,7 @@ This is the network-LB sibling of cleaner_json.py (App Service Plans) and follow
 the SAME output contract:
   * produces JSON only (no Excel),
   * rolling LAST-30-DAYS cost window from the run date (via --days), traffic
-    lookback default 90d (via --lookback-days),
+    lookback default 30d (via --lookback-days),
   * supports --category-json-output for a combining wrapper,
   * tracks per-subscription failures in the category metadata (use --strict to abort),
   * region emitted as the ARM code (e.g. "uksouth"); `action` is a top-level field.
@@ -264,45 +264,105 @@ def tag_vetoes(resource: dict) -> tuple[list[str], list[str]]:
 
 # ── Azure Monitor metrics ───────────────────────────────────────────────────—
 
+# Azure Monitor `metrics list` caps a single response at the most recent ~31 days
+# and SILENTLY drops anything older (no error), regardless of interval. A single
+# call for a 60/90-day lookback therefore only ever sees ~31 days — which
+# for an idle-resource cleaner is the dangerous direction (missed traffic => false
+# "idle"). Split the window into <=30-day chunks (a <=30-day lookback stays one
+# call) and sum. Chunk boundaries are contiguous, so each day's total is counted
+# exactly once (an interior day as one full bucket, a boundary day as two partial
+# buckets that sum to the full day) — no dedup needed, no double-counting.
+_METRIC_CHUNK_DAYS = 30
+
+
 def get_metric_totals(resource_id: str, metrics: list[str],
                       start_iso: str, end_iso: str) -> tuple[dict[str, float], bool]:
     """Sum each metric over the window. Returns ({metric: total}, success)."""
-    result = az([
-        "monitor", "metrics", "list",
-        "--resource", resource_id,
-        "--metric", *metrics,
-        "--aggregation", "Total",
-        "--start-time", start_iso,
-        "--end-time", end_iso,
-        "--interval", "P1D",
-    ], quiet=True)
+    start = datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
+    end = datetime.fromisoformat(end_iso.replace("Z", "+00:00"))
     totals = {m: 0.0 for m in metrics}
-    if not result:
-        return totals, False
-    for v in result.get("value", []):
-        mname = (v.get("name") or {}).get("value") or ""
-        s = 0.0
-        for ts in v.get("timeseries", []):
-            for d in ts.get("data", []):
-                t = d.get("total")
-                if t:
-                    s += float(t)
-        if mname in totals:
-            totals[mname] = s
+
+    seg_start = start
+    while seg_start < end:
+        seg_end = min(seg_start + timedelta(days=_METRIC_CHUNK_DAYS), end)
+        result = az([
+            "monitor", "metrics", "list",
+            "--resource", resource_id,
+            "--metric", *metrics,
+            "--aggregation", "Total",
+            "--start-time", seg_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "--end-time", seg_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "--interval", "P1D",
+        ], quiet=True)
+        # Fail-safe: a dropped chunk would undercount traffic (=> false "idle"),
+        # so any chunk error invalidates the whole read (caller marks it unknown).
+        if not result:
+            return totals, False
+        for v in result.get("value", []):
+            mname = (v.get("name") or {}).get("value") or ""
+            if mname not in totals:
+                continue
+            for ts in v.get("timeseries", []):
+                for d in ts.get("data", []):
+                    t = d.get("total")
+                    if t:
+                        totals[mname] += float(t)
+        seg_start = seg_end
+
     return totals, True
 
 
-def get_locks(resource_id: str) -> tuple[list[str], bool]:
-    """Return (lock_names, success). Best-effort; needs read on Authorization/locks."""
-    result = az([
-        "rest", "--method", "get",
-        "--url", (f"https://management.azure.com{resource_id}"
-                  "/providers/Microsoft.Authorization/locks?api-version=2016-09-01"),
-    ], quiet=True)
+# Effective locks are checked at THREE scopes — the resource, its resource group, and
+# its subscription — because a CanNotDelete/ReadOnly lock INHERITS downward. The RG /
+# subscription lists use $filter=atScope() so only locks defined AT those scopes count;
+# a lock on a *sibling* resource in the same group (e.g. an ASR-Lock on a replica disk)
+# must NOT veto this resource. RG/subscription results are cached — many candidates
+# share them. (Management-group-scoped locks are not resolved.)
+_LOCK_API = "api-version=2016-09-01"
+_lock_scope_cache: dict[str, tuple[list[str], bool]] = {}
+_lock_cache_lock = threading.Lock()
+
+
+def _locks_at_scope(url: str) -> tuple[list[str], bool]:
+    """Return (lock_names, ok) for an ARM lock-list URL. Successful reads are cached by
+    URL so a shared resource-group / subscription scope is queried only once."""
+    with _lock_cache_lock:
+        cached = _lock_scope_cache.get(url)
+    if cached is not None:
+        return cached
+    result = az(["rest", "--method", "get", "--url", url], quiet=True)
     if result is None:
-        return [], False
-    names = [l.get("name", "lock") for l in (result.get("value") or [])]
-    return names, True
+        return [], False          # best-effort; don't cache a transient failure
+    out = ([l.get("name", "lock") for l in (result.get("value") or [])], True)
+    with _lock_cache_lock:
+        _lock_scope_cache[url] = out
+    return out
+
+
+def get_locks(resource_id: str) -> tuple[list[str], bool]:
+    """Return (effective_lock_names, ok), honouring locks that apply to the resource by
+    INHERITANCE — checked at the resource, its resource group, and its subscription.
+    The RG/subscription scopes use $filter=atScope() so a lock on a sibling resource in
+    the same group does not count. Best-effort: an unreadable scope is skipped, not
+    treated as locked. Needs read on Microsoft.Authorization/locks."""
+    base = "https://management.azure.com"
+    urls = [f"{base}{resource_id}/providers/Microsoft.Authorization/locks?{_LOCK_API}"]
+    parts = resource_id.strip("/").split("/")
+    seg = {parts[i].lower(): parts[i + 1] for i in range(0, len(parts) - 1, 2)}
+    sub, rg = seg.get("subscriptions"), seg.get("resourcegroups")
+    if sub and rg:
+        urls.append(f"{base}/subscriptions/{sub}/resourceGroups/{rg}"
+                    f"/providers/Microsoft.Authorization/locks?$filter=atScope()&{_LOCK_API}")
+    if sub:
+        urls.append(f"{base}/subscriptions/{sub}"
+                    f"/providers/Microsoft.Authorization/locks?$filter=atScope()&{_LOCK_API}")
+    names: list[str] = []
+    ok = False
+    for url in urls:
+        found, scope_ok = _locks_at_scope(url)
+        ok = ok or scope_ok
+        names += found
+    return names, ok
 
 
 # ── Cost Management ───────────────────────────────────────────────────────────
@@ -849,8 +909,21 @@ def analyze(subs: list[dict], do_lb: bool, do_agw: bool, days: int, lookback: in
     n_lb  = sum(1 for c in flagged if c["type"] == "LoadBalancer")
     n_agw = sum(1 for c in flagged if c["type"] == "ApplicationGateway")
     recoverable = [c for c in flagged if (c.get("cost") or 0) > 0 and c["category"] in RECOVERABLE_CATEGORIES]
-    total_save = sum(round((c["cost"] or 0) * 30.0 / days, 2) for c in recoverable)
-    currency = next((c["currency"] for c in flagged if c["currency"] not in ("N/A", "")), "USD")
+    # Per-currency rollup. NEVER sum recoverable cost across currencies — bucket by
+    # currency. savingsByCurrency is authoritative; the flat estimatedMonthlySaving
+    # reports the single largest currency only and sets multiCurrency.
+    by_currency: dict[str, float] = defaultdict(float)
+    for c in recoverable:
+        cur = c.get("currency")
+        if cur not in ("N/A", "", None):
+            by_currency[cur] += round((c["cost"] or 0) * 30.0 / days, 2)
+    savings_by_currency = {c: round(v, 2) for c, v in by_currency.items()}
+    if savings_by_currency:
+        currency = max(savings_by_currency, key=savings_by_currency.get)
+    else:
+        currency = next((c["currency"] for c in flagged if c["currency"] not in ("N/A", "")), "USD")
+    total_save = savings_by_currency.get(currency, 0.0)
+    multi_currency = len(savings_by_currency) > 1
     by_cat: dict[str, int] = defaultdict(int)
     for c in flagged:
         by_cat[c["category"]] += 1
@@ -867,13 +940,17 @@ def analyze(subs: list[dict], do_lb: bool, do_agw: bool, days: int, lookback: in
         "recoverableCount":       len(recoverable),
         "estimatedMonthlySaving": round(total_save, 2),
         "currency":               currency,
+        "multiCurrency":          multi_currency,
+        "savingsByCurrency":      savings_by_currency,
         "byCategory":             dict(by_cat),
         "lockCheck":              do_lock_check,
         "strict":                 strict,
         "failedSubscriptions":    failed,
     }
     LOG.log(f"LB cleaner: {len(recommendations)} recommendation(s), "
-            f"~{total_save:.2f} {currency}/mo recoverable")
+            f"~{total_save:.2f} {currency}/mo recoverable"
+            + (f" [+{len(savings_by_currency) - 1} more currency total(s) in savingsByCurrency]"
+               if multi_currency else ""))
     return recommendations, metadata
 
 
@@ -913,8 +990,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lb-only", action="store_true", help="Only scan Load Balancers.")
     p.add_argument("--appgw-only", action="store_true", help="Only scan Application Gateways.")
     p.add_argument("--days", type=int, default=30, help="Cost Management window in days (default 30).")
-    p.add_argument("--lookback-days", type=int, default=90,
-                   help="Traffic idle window in days (default 90; capped at metric retention).")
+    p.add_argument("--lookback-days", type=int, default=30,
+                   help="Traffic idle window in days (default 30; capped at metric retention 90).")
     p.add_argument("--no-lock-check", action="store_true",
                    help="Skip the per-resource lock lookup (faster, but drops a safety veto).")
     p.add_argument("--include-disabled-subs", action="store_true",

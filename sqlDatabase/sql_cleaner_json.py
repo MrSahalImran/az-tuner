@@ -29,6 +29,10 @@ PER-RESOURCE CLASSIFICATION
 
 GUARDRAILS (excluded, never recommended): TOO_NEW, GEO_SECONDARY,
 DR_CHECK_FAILED, NO_DATA, METRICS_ERROR — surfaced as counts in category metadata.
+The GEO_SECONDARY / DR_CHECK_FAILED guardrail applies to BOTH standalone databases
+AND elastic pools: a pool on a failover-group standby server, or whose members are
+geo-replication secondaries, is passive DR (reads ~0 activity) and is never
+recommended for deletion.
 
 USAGE
 -----
@@ -429,6 +433,42 @@ def is_geo_secondary(db: dict) -> bool | None:
     return False
 
 
+def pool_is_geo_secondary(pool: dict) -> bool | None:
+    """Is this elastic pool part of a DR / geo-replication topology?
+    True = it is a secondary (KEEP), False = not, None = could-not-determine
+    (fail-safe exclude). An elastic pool is not itself geo-replicated — its member
+    databases are — so, mirroring is_geo_secondary at pool granularity, we check:
+      1) whether the pool's SERVER hosts any failover group in Secondary role
+         (covers member pools AND empty pools sitting on a standby server), then
+      2) whether any member database is an active geo-replication secondary."""
+    rg, srv, sub = pool["resourceGroup"], pool["server"], pool["subscriptionId"]
+    # 1) Failover groups on the server. A Secondary-role group means the whole
+    #    server is a DR standby — nothing on it should be recommended for deletion.
+    fgs = az(["sql", "failover-group", "list", "--resource-group", rg, "--server", srv],
+             subscription_id=sub, quiet=True)
+    if fgs is None:
+        return None
+    for fg in fgs:
+        if "secondary" in (fg.get("replicationRole") or "").lower():
+            return True
+    # 2) Active geo-replication without a failover group: inspect member databases.
+    dbs = az(["sql", "elastic-pool", "list-dbs",
+              "--resource-group", rg, "--server", srv, "--name", pool["name"]],
+             subscription_id=sub, quiet=True)
+    if dbs is None:
+        return None
+    for db in dbs:
+        links = az(["sql", "db", "replica", "list-links",
+                    "--resource-group", rg, "--server", srv, "--name", db["name"]],
+                   subscription_id=sub, quiet=True)
+        if links is None:
+            return None
+        for link in links:
+            if "secondary" in (link.get("role") or "").lower():
+                return True
+    return False
+
+
 # ── Cost Management (one grouped call per subscription) ───────────────────────
 
 def get_sub_cost_map(sub_id: str, start_date: str, end_date: str) -> dict[str, tuple[float, str]]:
@@ -788,6 +828,32 @@ def analyze(args: argparse.Namespace, strict: bool) -> tuple[list[dict], dict]:
             wasteful_pools.append(p)
         LOG.log(f"Phase 2p done — {len(wasteful_pools)} wasteful pool(s)")
 
+    # ── Phase 2p-DR: geo-secondary guardrail for POOLS (mirror of Phase 2b) ───
+    # A pool flagged EMPTY/IDLE may be a geo-replication / failover DR secondary —
+    # passive by design, so it reads ~0 activity and looks "wasteful". Exclude any
+    # such pool exactly like standalone geo-secondary databases (fail-safe on error).
+    if wasteful_pools:
+        LOG.log(f"=== Phase 2p-DR: Pool DR/geo-secondary check ({MAX_GUARD_WORKERS} parallel) ===")
+        survivors: list[dict] = []
+        with ThreadPoolExecutor(max_workers=MAX_GUARD_WORKERS) as ex:
+            futs = {ex.submit(pool_is_geo_secondary, p): p for p in wasteful_pools}
+            for fut in as_completed(futs):
+                p = futs[fut]
+                sec = fut.result()
+                if sec is False:
+                    survivors.append(p)
+                    continue
+                reason = "GEO_SECONDARY" if sec is True else "DR_CHECK_FAILED"
+                detail = ("geo-replication/failover secondary pool" if sec is True
+                          else "could not determine pool DR role — excluded (fail-safe)")
+                excluded.append({"id": p["id"], "name": p["name"], "server": p["server"],
+                                 "sub_name": p["sub_name"], "subscriptionId": p["subscriptionId"],
+                                 "resourceGroup": p["resourceGroup"], "location": p["location"],
+                                 "skuName": p["skuName"], "tier": p["tier"],
+                                 "reason": reason, "detail": detail})
+        wasteful_pools = survivors
+        LOG.log(f"Phase 2p-DR done — {len(wasteful_pools)} pool(s) after DR exclusion")
+
     # ── Phase 3: cost ─────────────────────────────────────────────────────────
     subs_with = sorted({d["subscriptionId"] for d in idle_candidates}
                        | {p["subscriptionId"] for p in wasteful_pools})
@@ -850,8 +916,21 @@ def analyze(args: argparse.Namespace, strict: bool) -> tuple[list[dict], dict]:
     recommendations.sort(key=lambda r: (CONFIDENCE_ORDER.get(r["metadata"]["confidence"], 9),
                                         -(r["potentialSavings"] or 0.0)))
 
-    total_save = sum(r["potentialSavings"] for r in recommendations if r["potentialSavings"])
-    currency = next((r["currency"] for r in recommendations if r["currency"] not in ("N/A", "")), "USD")
+    # Per-currency rollup. NEVER sum potentialSavings across currencies — bucket by
+    # currency. savingsByCurrency is authoritative; the flat estimatedMonthlySaving
+    # reports the single largest currency only and sets multiCurrency.
+    by_currency: dict[str, float] = defaultdict(float)
+    for r in recommendations:
+        s = r["potentialSavings"] or 0.0
+        if s and r["currency"] not in ("N/A", ""):
+            by_currency[r["currency"]] += s
+    savings_by_currency = {c: round(v, 2) for c, v in by_currency.items()}
+    if savings_by_currency:
+        currency = max(savings_by_currency, key=savings_by_currency.get)
+    else:
+        currency = next((r["currency"] for r in recommendations if r["currency"] not in ("N/A", "")), "USD")
+    total_save = savings_by_currency.get(currency, 0.0)
+    multi_currency = len(savings_by_currency) > 1
     excl_counts: dict[str, int] = defaultdict(int)
     for e in excluded:
         excl_counts[e["reason"]] += 1
@@ -867,12 +946,16 @@ def analyze(args: argparse.Namespace, strict: bool) -> tuple[list[dict], dict]:
         "recommendations":        len(recommendations),
         "estimatedMonthlySaving": round(total_save, 2),
         "currency":               currency,
+        "multiCurrency":          multi_currency,
+        "savingsByCurrency":      savings_by_currency,
         "excludedByGuardrail":    dict(excl_counts),
         "strict":                 strict,
         "failedSubscriptions":    failed,
     }
     LOG.log(f"SQL cleaner: {len(recommendations)} recommendation(s) "
-            f"({len(db_rows)} db, {len(pool_rows)} pool), ~{total_save:.2f} {currency}/mo")
+            f"({len(db_rows)} db, {len(pool_rows)} pool), ~{total_save:.2f} {currency}/mo"
+            + (f" [+{len(savings_by_currency) - 1} more currency total(s) in savingsByCurrency]"
+               if multi_currency else ""))
     return recommendations, metadata
 
 
