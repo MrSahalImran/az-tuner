@@ -15,6 +15,10 @@ SERVICES (registry — add a new service by appending to SERVICES)
                    (cleaner_lb_specialized, … future LB leaf scripts)
   sqldatabase   -> sqlDatabase/sqldatabase_recommendations.py
                    (cleaner_asd_database, … future SQL leaf scripts)
+  redis         -> redis/redis_recommendations.py
+                   (cleaner_redis_database, … future Redis leaf scripts)
+  snapshots     -> snapshots/snapshots_recommendations.py
+                   (cleaner_snapshot_storage, … future Snapshot leaf scripts)
 
 DESIGN
 ------
@@ -37,6 +41,17 @@ Each service wrapper runs independently (its own az session check + discovery).
 Per-subscription failures inside a service are tolerated and recorded in that
 category's metadata, UNLESS --strict is passed (then a service aborts non-zero on
 the first subscription failure, which fails the whole run by all-or-nothing).
+
+COMPLETENESS
+------------
+The per-leaf rate-limiting/pacing is KEPT deliberately — it is what stops Azure
+from 429-dropping records, so it is how we fetch ALL records. But a subscription
+that still exhausts its retries under load is dropped by its leaf and only noted
+in metadata.failedSubscriptions. After harvesting, the master AUDITS every
+category's failedSubscriptions and WARNS about any subscription whose records
+could not be fully fetched — so an incomplete run is never silent. Pass
+--require-complete to turn any such gap into a hard failure (write nothing,
+non-zero exit), guaranteeing the combined JSON is complete.
 
 USAGE
 -----
@@ -78,9 +93,19 @@ SERVICES: dict[str, dict] = {
         "out":   "sqldatabase.json",
         "flags": [],
     },
+    "redis": {
+        "cmd":   os.path.join("redis", "redis_recommendations.py"),
+        "out":   "redis.json",
+        "flags": ["lookback_days", "no_lock_check"],
+    },
+    "snapshots": {
+        "cmd":   os.path.join("snapshots", "snapshots_recommendations.py"),
+        "out":   "snapshots.json",
+        "flags": ["min_age_days", "incremental_only", "full_only", "no_lock_check"],
+    },
 }
 # Order categories appear in the final JSON.
-SERVICE_ORDER = ["appservice", "loadbalancer", "sqldatabase"]
+SERVICE_ORDER = ["appservice", "loadbalancer", "sqldatabase", "redis", "snapshots"]
 
 # dest -> (cli flag, kind). kind="store_true" appends the flag when truthy;
 # kind="value" appends `flag value` when not None.
@@ -96,6 +121,10 @@ SERVICE_FLAG_CLI = {
     "appgw_only":               ("--appgw-only", "store_true"),
     "lookback_days":            ("--lookback-days", "value"),
     "no_lock_check":            ("--no-lock-check", "store_true"),
+    # Snapshots
+    "min_age_days":             ("--min-age-days", "value"),
+    "incremental_only":         ("--incremental-only", "store_true"),
+    "full_only":                ("--full-only", "store_true"),
 }
 
 
@@ -119,6 +148,9 @@ def parse_args() -> argparse.Namespace:
                    help="Pass --strict to each service: a single subscription failure aborts the run.")
     p.add_argument("--include-disabled-subs", action="store_true",
                    help="Also scan subscriptions not in an active state (Enabled/Warned/PastDue).")
+    p.add_argument("--require-complete", action="store_true",
+                   help="Fail the whole run (write nothing) if ANY subscription could not be fully "
+                        "fetched (e.g. throttled out after retries). Guarantees a complete combined JSON.")
     # App Service-specific (routed only to the appservice service).
     p.add_argument("--threshold", type=float, default=None, help="App Service rightsizer flag threshold %% (default 30).")
     p.add_argument("--target", type=float, default=None, help="App Service rightsizer downsize target %% (default 60).")
@@ -126,11 +158,20 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--empty-only", action="store_true", help="App Service cleaner: only EMPTY plans.")
     p.add_argument("--include-hardware-refresh", action="store_true",
                    help="App Service modernization: also emit neutral/cost-more/unpriced legacy plans.")
-    # Load Balancer-specific (routed only to the loadbalancer service).
+    # Load Balancer / Redis (--lb-only/--appgw-only -> LB only; --lookback-days/--no-lock-check -> LB + Redis).
     p.add_argument("--lb-only", action="store_true", help="Load Balancer: only scan Load Balancers.")
     p.add_argument("--appgw-only", action="store_true", help="Load Balancer: only scan Application Gateways.")
-    p.add_argument("--lookback-days", type=int, default=None, help="Load Balancer traffic idle window (leaf default 90).")
-    p.add_argument("--no-lock-check", action="store_true", help="Load Balancer: skip per-resource lock lookup.")
+    p.add_argument("--lookback-days", type=int, default=None,
+                   help="Idle/traffic lookback window in days for LB + Redis (leaf default 30).")
+    p.add_argument("--no-lock-check", action="store_true",
+                   help="Skip per-resource lock lookup (LB + Redis + Snapshots).")
+    # Snapshots-specific (routed only to the snapshots service).
+    p.add_argument("--min-age-days", type=int, default=None,
+                   help="Snapshots: only flag snapshots at least this many days old (leaf default 30).")
+    p.add_argument("--incremental-only", action="store_true",
+                   help="Snapshots: only scan incremental snapshots.")
+    p.add_argument("--full-only", action="store_true",
+                   help="Snapshots: only scan full (non-incremental) snapshots.")
     # Envelope-level (master owns these).
     p.add_argument("--output", default=None, help="Final combined JSON path (auto-named if omitted).")
     p.add_argument("--run-id", default=None, help="runId for the envelope (default: today's date).")
@@ -188,6 +229,29 @@ def _extract_categories(obj) -> list[dict]:
     raise RuntimeError("unrecognized output shape (no categories / factorKey)")
 
 
+def _collect_incomplete(categories: list[dict]) -> list[dict]:
+    """Scan harvested categories for subscriptions a leaf could NOT fully fetch
+    (recorded in metadata.failedSubscriptions — e.g. throttled out after retries).
+    Records for these subscriptions are missing from the combined JSON. Returns a
+    flat list of {factorKey, subscriptionId, subscriptionName, phase, error}."""
+    problems: list[dict] = []
+    for cat in categories:
+        if not isinstance(cat, dict):
+            continue
+        fk = cat.get("factorKey", "?")
+        meta = cat.get("metadata") or {}
+        for fs in meta.get("failedSubscriptions") or []:
+            fs = fs or {}
+            problems.append({
+                "factorKey":        fk,
+                "subscriptionId":   fs.get("subscriptionId", "?"),
+                "subscriptionName": fs.get("subscriptionName", ""),
+                "phase":            fs.get("phase", ""),
+                "error":            fs.get("error", ""),
+            })
+    return problems
+
+
 def _run_service(svc: str, args: argparse.Namespace, out_path: str) -> list[dict]:
     """Run one service wrapper; return its category objects, or raise RuntimeError."""
     cmd = _service_args(svc, args, out_path)
@@ -240,6 +304,25 @@ def main() -> int:
                 _log(f"FAILED: {exc}")
                 _log("Aborting — no combined JSON written (all-or-nothing).")
                 return 1
+
+        # COMPLETENESS AUDIT: pacing is kept, so throttling is rare — but a
+        # subscription that still exhausts its retries is dropped by its leaf and
+        # only noted in metadata.failedSubscriptions. Surface it so an incomplete
+        # run is never silent; hard-fail on --require-complete.
+        incomplete = _collect_incomplete(categories)
+        if incomplete:
+            _log(f"WARNING: {len(incomplete)} subscription-level fetch failure(s) — "
+                 f"their records are MISSING from the combined JSON:")
+            for p in incomplete:
+                who = p["subscriptionName"] or p["subscriptionId"]
+                _log(f"  - [{p['factorKey']}] {who} "
+                     f"({p['phase'] or 'unknown phase'}): {(p['error'] or '')[:160]}")
+            if args.require_complete:
+                _log("Aborting — --require-complete set and the fetch was incomplete "
+                     "(no combined JSON written).")
+                return 1
+            _log("Proceeding with a PARTIAL result. Re-run, or pass --require-complete "
+                 "to enforce completeness.")
 
         now = datetime.now(timezone.utc)
         envelope = {
