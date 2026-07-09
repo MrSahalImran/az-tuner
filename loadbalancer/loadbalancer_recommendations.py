@@ -77,6 +77,8 @@ def parse_args() -> argparse.Namespace:
     # Common pass-through (apply to every leaf).
     p.add_argument("--test", action="store_true", help="Run each leaf on the single richest subscription.")
     p.add_argument("--sub", default=None, help="Target one subscription by name or ID.")
+    p.add_argument("--subs-file", default=None, metavar="PATH",
+                   help="Restrict to the subscription IDs listed in PATH (one per line).")
     p.add_argument("--days", type=int, default=30, help="Cost window in days (default 30).")
     p.add_argument("--config-dir", default=None, metavar="PATH",
                    help="Isolated Azure CLI config dir (e.g. ~/.eptura).")
@@ -108,6 +110,8 @@ def _common_child_args(args: argparse.Namespace, out_path: str) -> list[str]:
         cmd += ["--test"]
     if args.sub:
         cmd += ["--sub", args.sub]
+    if args.subs_file:
+        cmd += ["--subs-file", args.subs_file]
     if args.strict:
         cmd += ["--strict"]
     if args.include_disabled_subs:

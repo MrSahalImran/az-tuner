@@ -18,7 +18,7 @@ SERVICES (registry — add a new service by appending to SERVICES)
   redis         -> redis/redis_recommendations.py
                    (cleaner_redis_database, … future Redis leaf scripts)
   snapshots     -> snapshots/snapshots_recommendations.py
-                   (cleaner_snapshot_storage, … future Snapshot leaf scripts)
+                   (cleaner_storage, … future Snapshot leaf scripts)
 
 DESIGN
 ------
@@ -64,6 +64,7 @@ USAGE
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 import shutil
@@ -132,6 +133,18 @@ def _log(msg: str) -> None:
     print(f"[finops] {msg}", flush=True, file=sys.stderr)
 
 
+def _load_subs_file(path: str) -> list[str]:
+    """Parse a --subs-file: one subscription ID per line; blank lines and trailing/
+    whole-line #-comments ignored. Returns lowercased IDs (order preserved)."""
+    ids: list[str] = []
+    with open(os.path.expanduser(path), "r", encoding="utf-8") as f:
+        for line in f:
+            tok = line.split("#", 1)[0].strip()
+            if tok:
+                ids.append(tok.lower())
+    return ids
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Run multiple Azure service wrappers and combine them into one FinOps JSON (all-or-nothing).")
@@ -141,6 +154,11 @@ def parse_args() -> argparse.Namespace:
     # Common pass-through (apply to every service wrapper).
     p.add_argument("--test", action="store_true", help="Run each service on the single richest subscription.")
     p.add_argument("--sub", default=None, help="Target one subscription by name or ID.")
+    p.add_argument("--subs-file", default=None, metavar="PATH",
+                   help="Restrict the run to the subscription IDs listed in PATH (one ID per line; "
+                        "blank lines and #-comments ignored). Overrides --sub/--test and scans "
+                        "exactly those subscriptions, including disabled ones. Use with --mav-id/"
+                        "--mav-name to scope a run to one MAV's subscriptions.")
     p.add_argument("--days", type=int, default=30, help="Rolling window in days (default 30).")
     p.add_argument("--config-dir", default=None, metavar="PATH",
                    help="Isolated Azure CLI config dir (e.g. ~/.eptura).")
@@ -202,6 +220,8 @@ def _service_args(svc: str, args: argparse.Namespace, out_path: str) -> list[str
         cmd += ["--test"]
     if args.sub:
         cmd += ["--sub", args.sub]
+    if args.subs_file:
+        cmd += ["--subs-file", os.path.abspath(os.path.expanduser(args.subs_file))]
     if args.strict:
         cmd += ["--strict"]
     if args.include_disabled_subs:
@@ -288,6 +308,18 @@ def main() -> int:
             _log(f"ERROR: --config-dir '{args.config_dir}' does not exist.")
             return 1
 
+    if args.subs_file:
+        sf = os.path.abspath(os.path.expanduser(args.subs_file))
+        if not os.path.isfile(sf):
+            _log(f"ERROR: --subs-file '{args.subs_file}' does not exist.")
+            return 1
+        n_subs = len(_load_subs_file(sf))
+        if not n_subs:
+            _log(f"ERROR: --subs-file '{args.subs_file}' contains no subscription IDs.")
+            return 1
+        _log(f"Restricting run to {n_subs} subscription(s) from {args.subs_file} "
+             f"(MAV {args.mav_id or '?'} / {args.mav_name or '?'}).")
+
     services = _selected_services(args)
     _log(f"services: {', '.join(services)}")
 
@@ -337,7 +369,12 @@ def main() -> int:
             ts = now.strftime("%Y%m%d_%H%M%S")
             client = (os.path.basename(os.path.normpath(os.path.expanduser(args.config_dir))).lstrip(".")
                       or "finops") if args.config_dir else "finops"
-            out = f"finops_recommendations_{client}_{ts}.json"
+            mav = ""
+            if args.mav_name or args.mav_id:
+                slug = re.sub(r"[^A-Za-z0-9]+", "", args.mav_name or "")
+                parts = [p for p in (slug, str(args.mav_id).strip()) if p]
+                mav = ("_" + "_".join(parts)) if parts else ""
+            out = f"finops_recommendations_{client}{mav}_{ts}.json"
         _write_atomic(envelope, out)
 
         total = sum(len(c.get("recommendations") or []) for c in categories)

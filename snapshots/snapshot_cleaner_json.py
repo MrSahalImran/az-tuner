@@ -23,7 +23,7 @@ NOT distinguish are carved out to `review_snapshot` instead of delete:
 
 CATEGORY
 --------
-  factorKey = "cleaner_snapshot_storage"
+  factorKey = "cleaner_storage"
 
 RESOURCE TYPE COVERED
 ---------------------
@@ -84,7 +84,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 # ── Category identity ─────────────────────────────────────────────────────────
-FACTOR_KEY = "cleaner_snapshot_storage"
+FACTOR_KEY = "cleaner_storage"
 SCRIPT_NAME = "snapshot_cleaner_json.py"
 
 # ── Concurrency knobs ────────────────────────────────────────────────────────
@@ -282,6 +282,18 @@ def get_subscriptions(include_disabled: bool = False) -> list[dict]:
     if include_disabled:
         return result
     return [s for s in result if s.get("state") in ACTIVE_SUB_STATES]
+
+
+def load_subs_file(path: str) -> set[str]:
+    """Read a --subs-file: one subscription ID per line; blank lines and #-comments
+    (whole-line or trailing) ignored. Returns a set of lowercased subscription IDs."""
+    wanted: set[str] = set()
+    with open(os.path.expanduser(path), "r", encoding="utf-8") as f:
+        for line in f:
+            tok = line.split("#", 1)[0].strip()
+            if tok:
+                wanted.add(tok.lower())
+    return wanted
 
 
 # ── Discovery (Resource Graph: paged, tenant-wide) ────────────────────────────
@@ -787,7 +799,7 @@ def analyze(args: argparse.Namespace, min_age_days: int, strict: bool
     excluded: list[dict] = []
     failed: list[dict] = []
 
-    subs = get_subscriptions(args.include_disabled_subs)
+    subs = get_subscriptions(args.include_disabled_subs or bool(getattr(args, "subs_file", None)))
     sub_name_by_id = {s["id"]: s["name"] for s in subs}
     active_ids = set(sub_name_by_id)
 
@@ -820,7 +832,12 @@ def analyze(args: argparse.Namespace, min_age_days: int, strict: bool
     for r in snapshots:
         r["sub_name"] = sub_name_by_id.get(r["subscriptionId"], r["subscriptionId"][:8])
 
-    if args.sub:
+    if getattr(args, "subs_file", None):
+        wanted = load_subs_file(args.subs_file)
+        for missing in sorted(wanted - {i.lower() for i in active_ids}):
+            LOG.log(f"WARN: requested subscription {missing} not found in this context — skipping")
+        snapshots = [s for s in snapshots if s["subscriptionId"].lower() in wanted]
+    elif args.sub:
         key = args.sub.lower()
         snapshots = [s for s in snapshots
                      if key in s["sub_name"].lower() or key == s["subscriptionId"].lower()]
@@ -1011,6 +1028,10 @@ def parse_args() -> argparse.Namespace:
                     "(delete clean orphans like AWS/GCP; review DR/sole-copy/locked).")
     p.add_argument("--test", action="store_true", help="Run on the single richest subscription (fast check).")
     p.add_argument("--sub", default=None, help="Target one subscription by name or ID.")
+    p.add_argument("--subs-file", default=None, metavar="PATH",
+                   help="Restrict to the subscription IDs listed in PATH (one per line; blank "
+                        "lines and #-comments ignored). Overrides --sub/--test; scans exactly "
+                        "those subs, including disabled ones.")
     p.add_argument("--days", type=int, default=30, help="Cost Management window in days (default 30).")
     p.add_argument("--min-age-days", type=int, default=DEFAULT_MIN_AGE_DAYS,
                    help=f"Only surface snapshots at least this many days old (default {DEFAULT_MIN_AGE_DAYS}).")

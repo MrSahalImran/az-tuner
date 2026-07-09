@@ -236,6 +236,18 @@ def get_subscriptions(include_disabled: bool = False) -> list[dict]:
     return [s for s in result if s.get("state") in ACTIVE_SUB_STATES]
 
 
+def load_subs_file(path: str) -> set[str]:
+    """Read a --subs-file: one subscription ID per line; blank lines and #-comments
+    (whole-line or trailing) ignored. Returns a set of lowercased subscription IDs."""
+    wanted: set[str] = set()
+    with open(os.path.expanduser(path), "r", encoding="utf-8") as f:
+        for line in f:
+            tok = line.split("#", 1)[0].strip()
+            if tok:
+                wanted.add(tok.lower())
+    return wanted
+
+
 # ── Discovery (Resource Graph: paged, tenant-wide) ────────────────────────────
 
 GRAPH_QUERY = """
@@ -698,7 +710,7 @@ def analyze(args: argparse.Namespace, strict: bool) -> tuple[list[dict], dict]:
     failed: list[dict] = []
     excluded: list[dict] = []
 
-    subs = get_subscriptions(args.include_disabled_subs)
+    subs = get_subscriptions(args.include_disabled_subs or bool(getattr(args, "subs_file", None)))
     sub_name_by_id = {s["id"]: s["name"] for s in subs}
     active_ids = set(sub_name_by_id)
 
@@ -710,7 +722,13 @@ def analyze(args: argparse.Namespace, strict: bool) -> tuple[list[dict], dict]:
     for r in dbs + pools:
         r["sub_name"] = sub_name_by_id.get(r["subscriptionId"], r["subscriptionId"][:8])
 
-    if args.sub:
+    if getattr(args, "subs_file", None):
+        wanted = load_subs_file(args.subs_file)
+        for missing in sorted(wanted - {i.lower() for i in active_ids}):
+            LOG.log(f"WARN: requested subscription {missing} not found in this context — skipping")
+        dbs   = [d for d in dbs if d["subscriptionId"].lower() in wanted]
+        pools = [p for p in pools if p["subscriptionId"].lower() in wanted]
+    elif args.sub:
         key = args.sub.lower()
         def _match(r): return key in r["sub_name"].lower() or key == r["subscriptionId"].lower()
         dbs   = [d for d in dbs if _match(d)]
@@ -991,6 +1009,10 @@ def parse_args() -> argparse.Namespace:
         description="Emit idle SQL database / empty-idle elastic pool cleanup recommendations as JSON.")
     p.add_argument("--test", action="store_true", help="Run on the single richest subscription (fast check).")
     p.add_argument("--sub", default=None, help="Target one subscription by name or ID.")
+    p.add_argument("--subs-file", default=None, metavar="PATH",
+                   help="Restrict to the subscription IDs listed in PATH (one per line; blank "
+                        "lines and #-comments ignored). Overrides --sub/--test; scans exactly "
+                        "those subs, including disabled ones.")
     p.add_argument("--days", type=int, default=30, help="Lookback window in days (default 30).")
     p.add_argument("--include-disabled-subs", action="store_true",
                    help="Also scan subscriptions not in an active state (Enabled/Warned/PastDue).")
