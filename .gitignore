@@ -3,3 +3,15 @@
 !*/
 !*.py
 !/.gitignore
+
+# Legacy Excel-era scripts and one-off helpers — kept local, not pushed.
+# (Superseded by the *_json.py leaves; not imported by any leaf.)
+appservice/cleaner.py
+appservice/rightsizer.py
+appservice/modernization.py
+appservice/overprovisioned.py
+appservice/getAppServiceData.py
+loadbalancer/lb_cleaner.py
+loadbalancer/v1_to_v2_cost_proof.py
+sqlDatabase/sql_cleaner.py
+sqlDatabase/gather_metrics.py
