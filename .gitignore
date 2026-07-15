@@ -4,6 +4,11 @@
 !*.py
 !/.gitignore
 
+# Virtualenv + nested co-worker repo (their own .py must not be tracked here).
+.venv/
+tuner-final/
+azure-tuner/
+
 # Legacy Excel-era scripts and one-off helpers — kept local, not pushed.
 # (Superseded by the *_json.py leaves; not imported by any leaf.)
 appservice/cleaner.py

@@ -9,8 +9,8 @@ category outputs into a single envelope.
 SERVICES (registry — add a new service by appending to SERVICES)
 ----------------------------------------------------------------
   appservice    -> appservice/appservice_recommendations.py
-                   (cleaner_appservice_compute, overprovision_appservice_compute,
-                    modernization_appservice_compute)
+                   (cleaner_appservice_compute, overprovisioned_appservice_compute,
+                    modernisation_appservice_compute)
   loadbalancer  -> loadbalancer/loadbalancer_recommendations.py
                    (cleaner_lb_specialized, … future LB leaf scripts)
   sqldatabase   -> sqlDatabase/sqldatabase_recommendations.py
@@ -18,7 +18,9 @@ SERVICES (registry — add a new service by appending to SERVICES)
   redis         -> redis/redis_recommendations.py
                    (cleaner_redis_database, … future Redis leaf scripts)
   snapshots     -> snapshots/snapshots_recommendations.py
-                   (cleaner_storage, … future Snapshot leaf scripts)
+                   (cleaner_snapshot_storage, … future Snapshot leaf scripts)
+  backup        -> backup/backup_recommendations.py
+                   (cleaner_backup_storage, … future Azure Backup leaf scripts)
 
 DESIGN
 ------
@@ -104,9 +106,66 @@ SERVICES: dict[str, dict] = {
         "out":   "snapshots.json",
         "flags": ["min_age_days", "incremental_only", "full_only", "no_lock_check"],
     },
+    "backup": {
+        "cmd":   os.path.join("backup", "backup_recommendations.py"),
+        "out":   "backup.json",
+        "flags": ["min_age_days", "include_empty_vaults", "no_lock_check"],
+    },
+    # ── Saurabh's tuner-final engines, adapted via saurabh/bridge.py ───────────
+    # These are src-layout packages (pydantic/httpx/loguru/azure-identity); run the
+    # pipeline under saurabh/requirements.txt deps. No service-specific master flags.
+    "disk": {
+        "cmd":   os.path.join("saurabh", "disk_recommendations.py"),
+        "out":   "disk.json",
+        "flags": [],
+    },
+    "vm": {
+        "cmd":   os.path.join("saurabh", "vm_recommendations.py"),
+        "out":   "vm.json",
+        "flags": [],
+    },
+    "natgateway": {
+        "cmd":   os.path.join("saurabh", "natgateway_recommendations.py"),
+        "out":   "natgateway.json",
+        "flags": [],
+    },
+    "ipaddress": {
+        "cmd":   os.path.join("saurabh", "ipaddress_recommendations.py"),
+        "out":   "ipaddress.json",
+        "flags": [],
+    },
+    "postgresql": {
+        "cmd":   os.path.join("saurabh", "postgresql_recommendations.py"),
+        "out":   "postgresql.json",
+        "flags": [],
+    },
+    # ── Co-worker 1's azure-tuner engines, adapted via azuretuner/bridge.py ────
+    # Flat scripts using the az CLI (openpyxl optional). No service-specific flags.
+    "functions": {
+        "cmd":   os.path.join("azuretuner", "functions_recommendations.py"),
+        "out":   "functions.json",
+        "flags": [],
+    },
+    "blob": {
+        "cmd":   os.path.join("azuretuner", "blob_recommendations.py"),
+        "out":   "blob.json",
+        "flags": [],
+    },
+    "files": {
+        "cmd":   os.path.join("azuretuner", "files_recommendations.py"),
+        "out":   "files.json",
+        "flags": [],
+    },
+    "containerregistry": {
+        "cmd":   os.path.join("azuretuner", "containerregistry_recommendations.py"),
+        "out":   "containerregistry.json",
+        "flags": [],
+    },
 }
 # Order categories appear in the final JSON.
-SERVICE_ORDER = ["appservice", "loadbalancer", "sqldatabase", "redis", "snapshots"]
+SERVICE_ORDER = ["appservice", "loadbalancer", "sqldatabase", "redis", "snapshots", "backup",
+                 "disk", "vm", "natgateway", "ipaddress", "postgresql",
+                 "functions", "blob", "files", "containerregistry"]
 
 # dest -> (cli flag, kind). kind="store_true" appends the flag when truthy;
 # kind="value" appends `flag value` when not None.
@@ -126,6 +185,8 @@ SERVICE_FLAG_CLI = {
     "min_age_days":             ("--min-age-days", "value"),
     "incremental_only":         ("--incremental-only", "store_true"),
     "full_only":                ("--full-only", "store_true"),
+    # Backup
+    "include_empty_vaults":     ("--include-empty-vaults", "store_true"),
 }
 
 
@@ -182,14 +243,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lookback-days", type=int, default=None,
                    help="Idle/traffic lookback window in days for LB + Redis (leaf default 30).")
     p.add_argument("--no-lock-check", action="store_true",
-                   help="Skip per-resource lock lookup (LB + Redis + Snapshots).")
-    # Snapshots-specific (routed only to the snapshots service).
+                   help="Skip per-resource lock lookup (LB + Redis + Snapshots + Backup).")
+    # Snapshots + Backup share --min-age-days (staleness threshold, leaf default 30).
     p.add_argument("--min-age-days", type=int, default=None,
-                   help="Snapshots: only flag snapshots at least this many days old (leaf default 30).")
+                   help="Staleness threshold in days for Snapshots (snapshot age) and Backup "
+                        "(last recovery point age); leaf default 30.")
     p.add_argument("--incremental-only", action="store_true",
                    help="Snapshots: only scan incremental snapshots.")
     p.add_argument("--full-only", action="store_true",
                    help="Snapshots: only scan full (non-incremental) snapshots.")
+    # Backup-specific (routed only to the backup service).
+    p.add_argument("--include-empty-vaults", action="store_true",
+                   help="Backup: also flag Recovery Services vaults with no protected items (~0 cost).")
     # Envelope-level (master owns these).
     p.add_argument("--output", default=None, help="Final combined JSON path (auto-named if omitted).")
     p.add_argument("--run-id", default=None, help="runId for the envelope (default: today's date).")
