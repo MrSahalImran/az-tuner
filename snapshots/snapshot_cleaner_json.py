@@ -23,7 +23,7 @@ NOT distinguish are carved out to `review_snapshot` instead of delete:
 
 CATEGORY
 --------
-  factorKey = "cleaner_storage"
+  factorKey = "cleaner_snapshot_storage"
 
 RESOURCE TYPE COVERED
 ---------------------
@@ -84,7 +84,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 # ── Category identity ─────────────────────────────────────────────────────────
-FACTOR_KEY = "cleaner_storage"
+FACTOR_KEY = "cleaner_snapshot_storage"
 SCRIPT_NAME = "snapshot_cleaner_json.py"
 
 # ── Concurrency knobs ────────────────────────────────────────────────────────
@@ -112,13 +112,19 @@ PROTECT_TAG_TOKENS = {
 IAC_TAG_TOKENS = {"terraform", "bicep", "pulumi", "iac", "managed-by", "managedby", "arm-template"}
 NOTE_TAG_KEYS = {"owner", "team", "costcenter", "cost-center", "env", "environment"}
 
-# Strong DR / intentional-restore-point NAME signals. Short tokens (asr/dr) are
-# matched as whole tokens; the rest are matched glued (prechange/preupgrade). We
-# deliberately DO NOT treat generic "snap"/"backup" as DR (too noisy).
+# Strong DR / intentional-restore-point NAME signals, matched WHOLE-TOKEN (so
+# 'android'/'hydra' don't hit 'dr', and 'replicaset' doesn't hit 'replica').
 DR_STRONG_TOKENS = {
     "asr", "dr", "disaster", "recovery", "restore", "failover",
     "standby", "replica", "rollback", "checkpoint",
 }
+# LONG strong tokens that are ALSO safe to match GLUED (no delimiter) — catches
+# 'restorepoint01', 'drfailovercopy', 'recoverysnap'. Each is long/specific enough
+# to have no benign-substring collisions. Deliberately EXCLUDES the short tokens
+# (asr, dr — would hit android/hydra/hundred) AND 'replica' (would hit k8s
+# 'replicaset'/'replication'); those stay whole-token via DR_STRONG_TOKENS.
+DR_STRONG_GLUED = {"disaster", "recovery", "restore", "failover",
+                   "standby", "rollback", "checkpoint"}
 DR_GLUED_TOKENS = ("prechange", "preupgrade", "predeploy", "prepatch",
                    "beforeupdate", "beforeupgrade", "beforepatch")
 
@@ -215,13 +221,26 @@ def _is_throttled(stderr: str, result: Any) -> tuple[bool, float]:
     if result and isinstance(result, dict):
         combined += json.dumps(result.get("error", {})).lower()
     if "429" in combined or "too many requests" in combined or "retryableexception" in combined:
-        for token in combined.split():
-            try:
-                val = float(token.rstrip(".,;"))
+        # Trust only an EXPLICIT retry-after hint — never the literal status code "429"
+        # (or any stray number in the message), which could produce a ~429s backoff.
+        for kw in ("retry-after", "retry after", "retryafter", "retry in", "try again in"):
+            idx = combined.find(kw)
+            if idx == -1:
+                continue
+            window = combined[idx + len(kw): idx + len(kw) + 24]
+            num, started = "", False              # first number after the hint, junk-tolerant
+            for ch in window:
+                if ch.isdigit() or (ch == "." and started):
+                    num, started = num + ch, True
+                elif started:
+                    break
+            if num:
+                try:
+                    val = float(num)
+                except ValueError:
+                    val = 0.0
                 if 1 <= val <= 600:
                     return True, val
-            except ValueError:
-                pass
         return True, RETRY_BASE_SEC
     return False, 0.0
 
@@ -423,7 +442,8 @@ def dr_named(name: str) -> bool:
     if _name_tokens(name) & DR_STRONG_TOKENS:
         return True
     glued = re.sub(r"[^a-z0-9]+", "", (name or "").lower())
-    return any(tok in glued for tok in DR_GLUED_TOKENS)
+    return any(tok in glued for tok in DR_GLUED_TOKENS) \
+        or any(tok in glued for tok in DR_STRONG_GLUED)
 
 
 def tag_vetoes(resource: dict) -> tuple[list[str], list[str]]:
@@ -841,6 +861,11 @@ def analyze(args: argparse.Namespace, min_age_days: int, strict: bool
         key = args.sub.lower()
         snapshots = [s for s in snapshots
                      if key in s["sub_name"].lower() or key == s["subscriptionId"].lower()]
+        matched = {s["subscriptionId"] for s in snapshots}
+        LOG.log(f"--sub '{args.sub}' matched {len(matched)} subscription(s), {len(snapshots)} snapshot(s)")
+        if len(matched) > 1:
+            names = ", ".join(sorted(sub_name_by_id.get(i, i) for i in matched))
+            LOG.log(f"  NOTE: --sub '{args.sub}' spans multiple subscriptions (substring match): {names}")
     elif args.test:
         counts: dict[str, int] = defaultdict(int)
         for s in snapshots:
@@ -1035,8 +1060,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--days", type=int, default=30, help="Cost Management window in days (default 30).")
     p.add_argument("--min-age-days", type=int, default=DEFAULT_MIN_AGE_DAYS,
                    help=f"Only surface snapshots at least this many days old (default {DEFAULT_MIN_AGE_DAYS}).")
-    p.add_argument("--incremental-only", action="store_true", help="Only scan incremental snapshots.")
-    p.add_argument("--full-only", action="store_true", help="Only scan full (non-incremental) snapshots.")
+    kind_grp = p.add_mutually_exclusive_group()
+    kind_grp.add_argument("--incremental-only", action="store_true", help="Only scan incremental snapshots.")
+    kind_grp.add_argument("--full-only", action="store_true", help="Only scan full (non-incremental) snapshots.")
     p.add_argument("--no-lock-check", action="store_true",
                    help="Skip the per-snapshot 3-scope resource-lock lookup (faster, drops a safety veto).")
     p.add_argument("--include-disabled-subs", action="store_true",

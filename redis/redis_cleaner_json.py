@@ -87,9 +87,20 @@ RETRY_BASE_SEC  = 15.0
 METRIC_RETENTION_DAYS = 90   # platform-metric retention ceiling for P1D rollups
 MIN_HISTORY_DAYS      = 7     # need at least this many days of metric history to judge
 
-# getcommands / setcommands drive the idle decision; the other two are context /
-# liveness only (an idle cache still emits them — see module docstring).
-CORE_METRICS = ["getcommands", "setcommands", "totalcommandsprocessed", "connectedclients"]
+# getcommands / setcommands drive the idle decision; totalcommandsprocessed and
+# connectedclients are context / liveness only (an idle cache still emits them).
+# cacheRead / cacheWrite (network bytes) catch the pub/sub / streams blind spot:
+# PUBLISH/SUBSCRIBE and XADD/XREAD move bytes but never register as GET or SET,
+# and Azure exposes no pub/sub-specific metric — see NONGETSET_REVIEW_BYTES_PER_DAY.
+CORE_METRICS = ["getcommands", "setcommands", "totalcommandsprocessed",
+                "connectedclients", "cacheRead", "cacheWrite"]
+
+# A candidate with 0 GET/SET that still moves at least this many bytes/day of cache
+# I/O is NOT safely "unused" — it may be serving pub/sub or streams. Above this
+# threshold the verdict is downgraded to review (not auto-delete). Health probes
+# and write-less replication move almost no payload, so bytes/day cleanly separates
+# a live pub/sub cache from a dead one. Override with --nongetset-review-mb.
+NONGETSET_REVIEW_BYTES_PER_DAY = 50 * 1024 * 1024   # 50 MB/day
 
 # Tags that mean "leave it alone" (hard veto) and "managed by code" (hard veto).
 PROTECT_TAG_TOKENS = {
@@ -186,13 +197,26 @@ def _is_throttled(stderr: str, result: Any) -> tuple[bool, float]:
     if result and isinstance(result, dict):
         combined += json.dumps(result.get("error", {})).lower()
     if "429" in combined or "too many requests" in combined or "retryableexception" in combined:
-        for token in combined.split():
-            try:
-                val = float(token.rstrip(".,;"))
+        # Trust only an EXPLICIT retry-after hint — never the literal status code "429"
+        # (or any stray number in the message), which could produce a ~429s backoff.
+        for kw in ("retry-after", "retry after", "retryafter", "retry in", "try again in"):
+            idx = combined.find(kw)
+            if idx == -1:
+                continue
+            window = combined[idx + len(kw): idx + len(kw) + 24]
+            num, started = "", False              # first number after the hint, junk-tolerant
+            for ch in window:
+                if ch.isdigit() or (ch == "." and started):
+                    num, started = num + ch, True
+                elif started:
+                    break
+            if num:
+                try:
+                    val = float(num)
+                except ValueError:
+                    val = 0.0
                 if 1 <= val <= 600:
                     return True, val
-            except ValueError:
-                pass
         return True, RETRY_BASE_SEC
     return False, 0.0
 
@@ -433,16 +457,22 @@ def fetch_signals(cache: dict, start_iso: str, end_iso: str, now: datetime) -> d
     set_series = _daily_series(by_name.get("setcommands", {}), "total")
     tot_series = _daily_series(by_name.get("totalcommandsprocessed", {}), "total")
     cc_series  = _daily_series(by_name.get("connectedclients", {}), "maximum")
+    read_series  = _daily_series(by_name.get("cacheRead", {}), "total")
+    write_series = _daily_series(by_name.get("cacheWrite", {}), "total")
 
     last_get = _last_active(get_series)
     last_set = _last_active(set_series)
     last_active = max([d for d in (last_get, last_set) if d], default=None)
 
+    cov = len(tot_series)                          # days the cache reported baseline ops
+    io_bytes = sum(v for _, v in read_series) + sum(v for _, v in write_series)
+
     return {
         "get_total":     sum(v for _, v in get_series),
         "set_total":     sum(v for _, v in set_series),
         "clients_max":   max((v for _, v in cc_series), default=0.0),
-        "coverage_days": len(tot_series),          # days the cache reported baseline ops
+        "coverage_days": cov,
+        "io_bytes_per_day": (io_bytes / cov) if cov else 0.0,  # pub/sub blind-spot signal
         "last_get":      last_get,
         "last_set":      last_set,
         "last_active":   last_active,
@@ -488,9 +518,13 @@ def geo_guardrail(cache: dict) -> tuple[str | None, str]:
                    subscription_id=cache["subscriptionId"], quiet=True)
         if links is None:
             return "DR_CHECK_FAILED", "could not list geo links — excluded (fail-safe)"
-        for link in links:
-            if "secondary" in (link.get("serverRole") or "").lower():
-                return "GEO_SECONDARY", "passive geo-replication secondary"
+        # ANY linked server means this cache is one half of a geo pair — deleting
+        # either end breaks replication. `serverRole` on a link describes the OTHER
+        # end (a primary lists its secondary and vice-versa), so role-matching would
+        # protect the wrong node; the presence of a link is the reliable signal.
+        if links:
+            roles = ", ".join(sorted({(l.get("serverRole") or "?") for l in links}))
+            return "GEO_SECONDARY", f"geo-replication pair member (linked role(s): {roles})"
         return None, ""
 
     # Enterprise: active geo-replication groups the database with peers. A group
@@ -500,7 +534,9 @@ def geo_guardrail(cache: dict) -> tuple[str | None, str]:
              "--resource-group", cache["resourceGroup"]],
             subscription_id=cache["subscriptionId"], quiet=True)
     if db is None:
-        return None, ""  # best-effort; do not block on an Enterprise DB read failure
+        # Fail-safe (matches the classic path): a failed read on a cache that COULD
+        # be a geo-group member excludes it rather than risking an unsafe delete.
+        return "DR_CHECK_FAILED", "could not read Enterprise geo state — excluded (fail-safe)"
     linked = ((db.get("geoReplication") or {}).get("linkedDatabases")) or []
     if len(linked) > 1:
         return "GEO_SECONDARY", "active geo-replication group member"
@@ -733,6 +769,7 @@ def to_recommendation(c: dict, days: int, lookback: int, unused_for: int, window
             "redisVersion":        c.get("redisVersion", ""),
             "getCommandsTotal":    int(c["sig"]["get_total"]),
             "setCommandsTotal":    int(c["sig"]["set_total"]),
+            "nonGetSetIoMbPerDay": round(c["sig"].get("io_bytes_per_day", 0.0) / 1048576, 1),
             "lastActiveDay":       c["sig"]["last_active"].strftime("%Y-%m-%d") if c["sig"]["last_active"] else None,
             "idleDays":            c.get("idle_days"),
             "lookbackDays":        lookback,
@@ -846,9 +883,18 @@ def analyze(args: argparse.Namespace, do_classic: bool, do_enterprise: bool,
         candidates = survivors
         LOG.log(f"Phase 2b done — {len(candidates)} after geo exclusion")
 
-    # ── Phase 2c: tag + lock vetoes (downgrade to review, don't drop) ─────────
+    # ── Phase 2c: tag + lock + pub/sub vetoes (downgrade to review, don't drop) ─
+    nongetset_bytes = args.nongetset_review_mb * 1024 * 1024
     for c in candidates:
         vetoes, notes = tag_vetoes(c)
+        # Pub/sub / streams blind spot: 0 GET/SET but real cache I/O means the cache
+        # is NOT safely unused (PUBLISH/SUBSCRIBE, XADD/XREAD never touch GET/SET).
+        # Downgrade to review rather than auto-delete.
+        bpd = (c.get("sig") or {}).get("io_bytes_per_day", 0.0)
+        if bpd >= nongetset_bytes:
+            vetoes = list(vetoes) + [
+                f"possible non-GET/SET workload (~{bpd / 1048576:.0f} MB/day cache I/O with "
+                f"0 GET/SET — pub/sub / streams are invisible to GET/SET); verify before delete"]
         c["vetoes"], c["tag_notes"] = vetoes, notes
     if candidates and not args.no_lock_check:
         LOG.log(f"=== Phase 2c: Lock check ({MAX_GUARD_WORKERS} parallel) ===")
@@ -994,6 +1040,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--min-history-days", type=int, default=MIN_HISTORY_DAYS,
                    help=f"Skip caches with fewer than this many days of metric history "
                         f"(default {MIN_HISTORY_DAYS}; guards against brand-new caches).")
+    p.add_argument("--nongetset-review-mb", type=float,
+                   default=NONGETSET_REVIEW_BYTES_PER_DAY / 1048576,
+                   help="Downgrade a 0-GET/SET cache to review (not delete) if it still moves at "
+                        "least this many MB/day of cache I/O — catches pub/sub / streams that are "
+                        f"invisible to GET/SET (default {NONGETSET_REVIEW_BYTES_PER_DAY // 1048576}).")
     p.add_argument("--no-lock-check", action="store_true",
                    help="Skip the per-cache resource-lock lookup (faster, drops a safety veto).")
     p.add_argument("--include-disabled-subs", action="store_true",

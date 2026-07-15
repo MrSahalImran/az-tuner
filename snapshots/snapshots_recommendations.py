@@ -10,7 +10,7 @@ sqlDatabase/sqldatabase_recommendations.py.
 
 LEAF SCRIPTS (registry — add a new one by appending to PIPELINE)
 ---------------------------------------------------------------
-  snapshot_cleaner_json.py  -> factorKey "cleaner_storage"
+  snapshot_cleaner_json.py  -> factorKey "cleaner_snapshot_storage"
   (future: snapshot_rightsizer_json.py, … — just add a PIPELINE entry)
 
 DESIGN
@@ -53,7 +53,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PIPELINE = [
     {
         "file":      "snapshot_cleaner_json.py",
-        "factorKey": "cleaner_storage",
+        "factorKey": "cleaner_snapshot_storage",
         "out":       "snapshot_cleaner.json",
         "flags":     ["min_age_days", "incremental_only", "full_only", "no_lock_check"],
     },
