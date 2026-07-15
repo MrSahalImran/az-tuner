@@ -20,8 +20,27 @@ CATEGORY
 
 PLAN CATEGORIES (per resource)
 ------------------------------
-  EMPTY       – numberOfSites == 0. Nothing runs on it. 100% waste.   (confidence HIGH)
-  FULLY_IDLE  – has apps but every visible app is Stopped, fully accounted.  (MEDIUM)
+  EMPTY       – numberOfSites == 0 AND no web/function app maps to the plan. (HIGH)
+  FULLY_IDLE  – has apps, every app is Stopped, fully accounted, and no deployment
+                slot is still running.                                       (MEDIUM)
+
+SCOPE (plan-level billing boundary vs the Azure Functions engine)
+-----------------------------------------------------------------
+We recommend on plans that bill FLAT at the plan level: every dedicated tier
+(Basic/Standard/Premium/PremiumV3/Isolated) — INCLUDING a dedicated plan that hosts
+function apps, because deleting the plan is what stops the charge. We defer the
+auto-scaling function plan tiers (Consumption/Dynamic, Elastic Premium, Flex) to the
+Azure Functions engine (idle_functions.py / overprovisioned_functions.py); those do
+not bill flat at the plan level and it owns their lifecycle. The routing keys on the
+plan TIER, not kind — a dedicated plan can carry kind="functionapp" yet is still ours.
+
+DELETE SAFETY (why the extra inventory calls)
+---------------------------------------------
+Both categories emit an IRREVERSIBLE delete, so neither trusts numberOfSites alone —
+that counter can be stale and does not distinguish a running deployment slot. Every
+plan is cross-checked against the real sites on it (az webapp list + az functionapp
+list), and a FULLY_IDLE candidate's apps have their slots enumerated before deletion.
+A plan whose emptiness/idleness cannot be positively verified is NOT recommended.
 
 USAGE
 -----
@@ -150,13 +169,26 @@ def _is_throttled(stderr: str, result: Any) -> tuple[bool, float]:
     if result and isinstance(result, dict):
         combined += json.dumps(result.get("error", {})).lower()
     if "429" in combined or "too many requests" in combined or "retryableexception" in combined:
-        for token in combined.split():
-            try:
-                val = float(token.rstrip(".,;"))
+        # Trust only an EXPLICIT retry-after hint — never the literal status code "429"
+        # (or any stray number in the message), which could produce a ~429s backoff.
+        for kw in ("retry-after", "retry after", "retryafter", "retry in", "try again in"):
+            idx = combined.find(kw)
+            if idx == -1:
+                continue
+            window = combined[idx + len(kw): idx + len(kw) + 24]
+            num, started = "", False              # first number after the hint, junk-tolerant
+            for ch in window:
+                if ch.isdigit() or (ch == "." and started):
+                    num, started = num + ch, True
+                elif started:
+                    break
+            if num:
+                try:
+                    val = float(num)
+                except ValueError:
+                    val = 0.0
                 if 1 <= val <= 600:
                     return True, val
-            except ValueError:
-                pass
         return True, RETRY_BASE_SEC
     return False, 0.0
 
@@ -237,6 +269,21 @@ def is_function_plan(plan: dict) -> bool:
     return "functionapp" in kind or "elastic" in kind or tier in ("dynamic", "elasticpremium")
 
 
+# Auto-scaling function plan TIERS owned by the Azure Functions engine
+# (idle_functions.py / overprovisioned_functions.py): Consumption (Dynamic),
+# Elastic Premium, Flex Consumption. These do NOT bill flat at the plan level, so
+# their lifecycle is the Functions engine's call. We key on TIER, not kind — a
+# DEDICATED plan (Basic/Standard/Premium/Isolated) that happens to host a function
+# app can carry kind="functionapp" but still bills at the plan level, so it stays
+# ours. Cross-checking those apps is exactly why we inventory function apps.
+AUTOSCALE_FUNCTION_TIERS = {"dynamic", "elasticpremium", "flexconsumption"}
+
+
+def is_autoscale_function_plan(plan: dict) -> bool:
+    tier = ((plan.get("sku") or {}).get("tier") or "").lower()
+    return tier in AUTOSCALE_FUNCTION_TIERS
+
+
 # ── Plan listing ──────────────────────────────────────────────────────────────
 
 def list_plans(sub_id: str) -> list[dict]:
@@ -252,20 +299,66 @@ def list_plans(sub_id: str) -> list[dict]:
     return unique
 
 
-def list_stopped_apps_on_plan_subs(sub_id: str) -> dict[str, list[dict]]:
-    """Map plan_id -> [apps] so FULLY_IDLE can be told from PARTIAL/ACTIVE."""
-    apps = az(["webapp", "list"], subscription_id=sub_id) or []
-    seen: set[str] = set()
+def list_apps_on_plan(sub_id: str) -> tuple[dict[str, list[dict]], bool]:
+    """Map plan_id -> [sites] across BOTH web apps and function apps, deduped by id.
+
+    `az webapp list` returns web apps only; function apps need `az functionapp list`.
+    Both are inventoried so EMPTY / FULLY_IDLE can be verified against the real sites
+    on a plan rather than the plan's `numberOfSites` counter alone (which can be stale
+    and does not distinguish a running deployment slot).
+
+    Returns (by_plan, inventory_ok). inventory_ok is False if either list call FAILED
+    (returned None after retries) — as opposed to legitimately returning no apps — so
+    the caller can refuse to emit a delete it could not verify.
+    """
     by_plan: dict[str, list[dict]] = defaultdict(list)
+    seen: set[str] = set()
+    inventory_ok = True
+    for base in ("webapp", "functionapp"):
+        apps = az([base, "list"], subscription_id=sub_id)
+        if apps is None:                 # call failed (not the same as "no apps")
+            inventory_ok = False
+            apps = []
+        for a in apps:
+            aid = (a.get("id") or "").lower()
+            if not aid or aid in seen:
+                continue
+            seen.add(aid)
+            plan_id = (a.get("serverFarmId") or a.get("appServicePlanId") or "").lower()
+            if plan_id:
+                a["_slot_base"] = base    # which CLI to use for its slot list
+                by_plan[plan_id].append(a)
+    return dict(by_plan), inventory_ok
+
+
+def _app_has_active_slot(app: dict, sub_id: str) -> bool | None:
+    """True if the app has a non-stopped deployment slot, False if it has none / all
+    stopped, or None if the slots could NOT be enumerated (caller treats None as
+    unsafe). Deployment slots serve traffic and bill independently of their parent
+    app's power state, so a stopped production app can still front a running slot."""
+    name = app.get("name")
+    rg = app.get("resourceGroup")
+    if not name or not rg:
+        return None
+    base = app.get("_slot_base") or "webapp"
+    slots = az([base, "deployment", "slot", "list", "--name", name, "--resource-group", rg],
+               subscription_id=sub_id)
+    if slots is None:                     # call failed → cannot confirm
+        return None
+    for s in slots:                       # [] (no slots) falls straight through to False
+        if (s.get("state") or "").lower() not in ("stopped", "disabled"):
+            return True
+    return False
+
+
+def _slots_block_delete(apps: list[dict], sub_id: str) -> bool:
+    """True if ANY app has a running slot OR its slots cannot be verified (fail-safe:
+    uncertainty must block a FULLY_IDLE delete recommendation)."""
     for a in apps:
-        aid = (a.get("id") or "").lower()
-        if aid in seen:
-            continue
-        seen.add(aid)
-        plan_id = (a.get("serverFarmId") or a.get("appServicePlanId") or "").lower()
-        if plan_id:
-            by_plan[plan_id].append(a)
-    return dict(by_plan)
+        res = _app_has_active_slot(a, sub_id)
+        if res is None or res:
+            return True
+    return False
 
 
 # ── Cost Management ───────────────────────────────────────────────────────────
@@ -335,34 +428,62 @@ def discover_subscription(sub: dict, include_stopped: bool) -> dict:
     LOG.log(f"[{sub_name}] listing plans …")
     plans = list_plans(sub_id)
 
-    apps_by_plan: dict[str, list[dict]] = {}
-    if include_stopped:
-        apps_by_plan = list_stopped_apps_on_plan_subs(sub_id)
+    # Always inventory the real sites on each plan (cheap: 2 ARM list calls per sub).
+    # EMPTY and FULLY_IDLE both recommend an IRREVERSIBLE delete, so neither may rest
+    # on the plan's numberOfSites counter alone — it can be stale and it hides slots.
+    apps_by_plan, inventory_ok = list_apps_on_plan(sub_id)
 
     candidates: list[dict] = []
     empty_total = 0
+    skipped_stale = 0        # numberOfSites=0 contradicted by a live site
+    skipped_unverified = 0   # could not confirm because the inventory call failed
+    skipped_slot = 0         # all apps stopped but a slot is active/unverifiable
+    skipped_funcplan = 0     # Consumption/EP/Flex — owned by the Functions engine
 
     for plan in plans:
         sku   = plan.get("sku") or {}
         n     = plan.get("numberOfSites", 0) or 0
         tier  = (sku.get("tier") or "Unknown")
+        apps  = apps_by_plan.get((plan.get("id") or "").lower(), [])
+
+        # Consumption / Elastic Premium / Flex plans do not bill flat at the plan
+        # level — the Azure Functions engine owns their lifecycle. Dedicated plans
+        # that host function apps DO bill at the plan level and stay in scope here.
+        if is_autoscale_function_plan(plan):
+            skipped_funcplan += 1
+            continue
 
         category = None
         running = stopped = 0
 
         if n == 0:
-            category = "EMPTY"
-            empty_total += 1
-        elif include_stopped:
-            apps = apps_by_plan.get((plan.get("id") or "").lower(), [])
+            # CRITICAL #2 fix: don't trust numberOfSites==0 blindly.
             if apps:
-                stopped = sum(1 for a in apps if (a.get("state") or "").lower() in ("stopped", "disabled"))
-                running = len(apps) - stopped
-                # SAFETY GUARD: az webapp list returns Web apps only — NOT Function
-                # apps or slots. If numberOfSites > visible web apps, something else
-                # lives on the plan; do NOT call it FULLY_IDLE.
-                fully_accounted = (len(apps) == n)
-                if running == 0 and stopped > 0 and fully_accounted:
+                # Counter says empty but real sites map to the plan → stale. Never delete.
+                skipped_stale += 1
+                LOG.log(f"  SKIP [{plan.get('name')}] numberOfSites=0 but {len(apps)} "
+                        f"live site(s) map to it — stale counter, not EMPTY")
+            elif not inventory_ok:
+                # Counter says empty but we could not inventory sites → cannot confirm.
+                skipped_unverified += 1
+                LOG.log(f"  SKIP [{plan.get('name')}] numberOfSites=0 but site inventory "
+                        f"unavailable — cannot confirm EMPTY")
+            else:
+                category = "EMPTY"
+                empty_total += 1
+        elif include_stopped and inventory_ok and apps:
+            stopped = sum(1 for a in apps if (a.get("state") or "").lower() in ("stopped", "disabled"))
+            running = len(apps) - stopped
+            # Every top-level site must be accounted for (guards hidden function apps).
+            fully_accounted = (len(apps) == n)
+            if running == 0 and stopped > 0 and fully_accounted:
+                # CRITICAL #1 fix: a stopped app can still front a RUNNING slot, which
+                # numberOfSites may not count. Confirm no slot is live before deleting.
+                if _slots_block_delete(apps, sub_id):
+                    skipped_slot += 1
+                    LOG.log(f"  SKIP [{plan.get('name')}] all apps stopped but a slot is "
+                            f"active/unverifiable — not FULLY_IDLE")
+                else:
                     category = "FULLY_IDLE"
 
         if category is None:
@@ -387,9 +508,18 @@ def discover_subscription(sub: dict, include_stopped: bool) -> dict:
             "currency":         "N/A",
         })
 
-    LOG.log(f"[{sub_name}] {len(plans)} plan(s), {empty_total} empty, {len(candidates)} candidate(s)")
+    skips = skipped_stale + skipped_unverified + skipped_slot
+    LOG.log(f"[{sub_name}] {len(plans)} plan(s), {empty_total} empty, {len(candidates)} candidate(s)"
+            + (f", {skipped_funcplan} function-plan(s) deferred to Functions engine" if skipped_funcplan else "")
+            + (f", {skips} guarded skip(s) "
+               f"(stale={skipped_stale}, unverified={skipped_unverified}, slot={skipped_slot})"
+               if skips else ""))
     return {"sub_id": sub_id, "sub_name": sub_name,
-            "total_plans": len(plans), "candidates": candidates}
+            "total_plans": len(plans), "candidates": candidates,
+            "skippedFunctionPlan": skipped_funcplan,
+            "skippedStaleCounter": skipped_stale,
+            "skippedUnverified": skipped_unverified,
+            "skippedActiveSlot": skipped_slot}
 
 
 # ── Window ────────────────────────────────────────────────────────────────────
@@ -553,6 +683,18 @@ def analyze(subs: list[dict], days: int, include_stopped: bool, strict: bool) ->
         "paidCandidates":       len(paid),
         "freeCandidates":       len(free),
         "currency":             currency,
+        # Consumption/Elastic-Premium/Flex plans intentionally left to the Azure
+        # Functions engine (they don't bill flat at the plan level). Dedicated plans
+        # hosting function apps are kept — they bill at the plan level.
+        "functionPlansDeferred": sum(s.get("skippedFunctionPlan", 0) for s in sub_summaries),
+        # Deletes that were suppressed by the site-inventory / slot guards. Non-zero
+        # here means a plan LOOKED empty/idle by numberOfSites but was not verifiably
+        # safe to delete — surfaced so a reviewer can see the guard actually fired.
+        "guardedSkips": {
+            "staleCounter":  sum(s.get("skippedStaleCounter", 0) for s in sub_summaries),
+            "unverified":    sum(s.get("skippedUnverified", 0) for s in sub_summaries),
+            "activeSlot":    sum(s.get("skippedActiveSlot", 0) for s in sub_summaries),
+        },
         "strict":               strict,
         "failedSubscriptions":  failed,
     }

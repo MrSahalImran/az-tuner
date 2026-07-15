@@ -16,7 +16,7 @@ original rightsizer.py (Excel output) is untouched. This copy:
 
 CATEGORY
 --------
-  factorKey = "overprovision_appservice_compute"
+  factorKey = "overprovisioned_appservice_compute"
 
 MODEL (unchanged from rightsizer.py)
 ------------------------------------
@@ -49,7 +49,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 # ── Category identity ─────────────────────────────────────────────────────────
-FACTOR_KEY = "overprovision_appservice_compute"
+FACTOR_KEY = "overprovisioned_appservice_compute"
 SCRIPT_NAME = "rightsizer_json.py"
 
 # ── Concurrency / rate knobs ──────────────────────────────────────────────────
@@ -68,6 +68,7 @@ FREE_SKU_NAMES   = {"f1", "d1", "y1"}
 DEFAULT_THRESHOLD = 30.0   # flag if a peak is below this
 DEFAULT_TARGET    = 60.0   # aim the post-downsize peak at or below this
 INTERVAL          = "PT1H"
+MONTH_DAYS        = 30.0   # normalise a --days window cost to a 30-day monthly run-rate
 
 # ── SKU catalog (cores/RAM/app-density per instance) ──────────────────────────
 SKU_CATALOG: dict[str, dict] = {
@@ -210,13 +211,26 @@ def _is_throttled(stderr: str, result: Any) -> tuple[bool, float]:
     if result and isinstance(result, dict):
         combined += json.dumps(result.get("error", {})).lower()
     if "429" in combined or "too many requests" in combined or "retryableexception" in combined:
-        for token in combined.split():
-            try:
-                val = float(token.rstrip(".,;"))
+        # Trust only an EXPLICIT retry-after hint — never the literal status code "429"
+        # (or any stray number in the message), which could produce a ~429s backoff.
+        for kw in ("retry-after", "retry after", "retryafter", "retry in", "try again in"):
+            idx = combined.find(kw)
+            if idx == -1:
+                continue
+            window = combined[idx + len(kw): idx + len(kw) + 24]
+            num, started = "", False              # first number after the hint, junk-tolerant
+            for ch in window:
+                if ch.isdigit() or (ch == "." and started):
+                    num, started = num + ch, True
+                elif started:
+                    break
+            if num:
+                try:
+                    val = float(num)
+                except ValueError:
+                    val = 0.0
                 if 1 <= val <= 600:
                     return True, val
-            except ValueError:
-                pass
         return True, RETRY_BASE_SEC
     return False, 0.0
 
@@ -569,14 +583,20 @@ def last_n_days(now: datetime, days: int) -> tuple[str, str, str, str, str]:
 
 # ── Savings ───────────────────────────────────────────────────────────────────
 
-def compute_saving(c: dict) -> None:
-    """Set monthly/annual saving + source on a RECOMMEND candidate, in place."""
+def compute_saving(c: dict, days: int) -> None:
+    """Set monthly cost/saving + source on a RECOMMEND candidate, in place.
+    Cost Management returns the ACTUAL total over the whole --days window; normalise it
+    to a 30-day monthly run-rate so 'monthly'/'annual' figures are correct for ANY --days.
+    At the default --days 30 the factor is 1.0, so nothing changes."""
+    factor = MONTH_DAYS / days if days > 0 else 1.0
+    c["window_cost"]    = round(c.get("cost", 0.0), 2)          # raw actual over the window
+    c["monthly_cost"]   = round(c.get("cost", 0.0) * factor, 2) # 30-day run-rate
     c["monthly_saving"] = None
     c["proj_cost"]      = None
     c["saving_source"]  = ""
     rec = c["rec"]
-    cost = c.get("cost", 0.0)
-    if rec["status"] != "RECOMMEND" or cost <= 0:
+    monthly_cost = c["monthly_cost"]
+    if rec["status"] != "RECOMMEND" or monthly_cost <= 0:
         return
 
     prices = c.get("region_prices") or {}
@@ -587,8 +607,8 @@ def compute_saving(c: dict) -> None:
     else:
         ratio, source = rec["target_cores"] / rec["cur_cores"], "linear-est"
 
-    c["proj_cost"]      = round(cost * ratio, 2)
-    c["monthly_saving"] = round(cost * (1 - ratio), 2)
+    c["proj_cost"]      = round(monthly_cost * ratio, 2)
+    c["monthly_saving"] = round(monthly_cost * (1 - ratio), 2)
     c["saving_source"]  = source
 
 
@@ -657,7 +677,8 @@ def to_recommendation(c: dict, threshold: float, target: float, ceiling: float,
             "thresholdPercent":     threshold,
             "targetPercent":        target,
             "ceilingPercent":       ceiling,
-            "currentCost":          round(c.get("cost", 0.0), 2),
+            "currentCost":          c.get("monthly_cost", round(c.get("cost", 0.0), 2)),
+            "windowCost":           c.get("window_cost", round(c.get("cost", 0.0), 2)),
             "projectedCost":        c.get("proj_cost"),
             "annualSavings":        round(saving * 12, 2) if saving is not None else None,
             "savingSource":         c.get("saving_source"),
@@ -774,7 +795,7 @@ def analyze(subs: list[dict], days: int, threshold: float, target: float,
 
     # ── Savings ──────────────────────────────────────────────────────────────
     for c in recs:
-        compute_saving(c)
+        compute_saving(c, days)
 
     recommendations = [to_recommendation(c, threshold, target, ceiling, period_label) for c in recs]
     recommendations.sort(key=lambda r: -((r["potentialSavings"] or 0.0)))

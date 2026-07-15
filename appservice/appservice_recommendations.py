@@ -6,8 +6,8 @@ Wrapper that produces ONE combined App Service FinOps recommendation JSON by run
 the three JSON copy scripts and merging their category outputs:
 
   cleaner_json.py        -> factorKey "cleaner_appservice_compute"
-  rightsizer_json.py     -> factorKey "overprovision_appservice_compute"
-  modernization_json.py  -> factorKey "modernization_appservice_compute"
+  rightsizer_json.py     -> factorKey "overprovisioned_appservice_compute"
+  modernization_json.py  -> factorKey "modernisation_appservice_compute"
 
 DESIGN (per APPSERVICE_JSON_WRAPPER_REQUIREMENTS.md)
 ----------------------------------------------------
@@ -49,8 +49,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # Order defines the order of categories in the final JSON.
 PIPELINE = [
     ("cleaner_json.py",       "cleaner_appservice_compute",       "cleaner.json"),
-    ("rightsizer_json.py",    "overprovision_appservice_compute", "rightsizer.json"),
-    ("modernization_json.py", "modernization_appservice_compute", "modernization.json"),
+    ("rightsizer_json.py",    "overprovisioned_appservice_compute", "rightsizer.json"),
+    ("modernization_json.py", "modernisation_appservice_compute", "modernization.json"),
 ]
 
 

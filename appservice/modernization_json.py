@@ -20,7 +20,7 @@ original modernization.py (Excel output) is untouched. This copy:
 
 CATEGORY
 --------
-  factorKey = "modernization_appservice_compute"
+  factorKey = "modernisation_appservice_compute"
 
 CORE-EQUIVALENT MAP:  S1/P1V2 -> P0V3 · S2/P2V2 -> P1V3 · S3/P3V2 -> P2V3
 Savings use the client's OWN effective rates (on-demand cost / usage from Cost
@@ -51,7 +51,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 # ── Category identity ─────────────────────────────────────────────────────────
-FACTOR_KEY = "modernization_appservice_compute"
+FACTOR_KEY = "modernisation_appservice_compute"
 SCRIPT_NAME = "modernization_json.py"
 
 # ── Concurrency / rate knobs ──────────────────────────────────────────────────
@@ -195,13 +195,26 @@ def _is_throttled(stderr: str, result: Any) -> tuple[bool, float]:
     if result and isinstance(result, dict):
         combined += json.dumps(result.get("error", {})).lower()
     if "429" in combined or "too many requests" in combined or "retryableexception" in combined:
-        for token in combined.split():
-            try:
-                val = float(token.rstrip(".,;"))
+        # Trust only an EXPLICIT retry-after hint — never the literal status code "429"
+        # (or any stray number in the message), which could produce a ~429s backoff.
+        for kw in ("retry-after", "retry after", "retryafter", "retry in", "try again in"):
+            idx = combined.find(kw)
+            if idx == -1:
+                continue
+            window = combined[idx + len(kw): idx + len(kw) + 24]
+            num, started = "", False              # first number after the hint, junk-tolerant
+            for ch in window:
+                if ch.isdigit() or (ch == "." and started):
+                    num, started = num + ch, True
+                elif started:
+                    break
+            if num:
+                try:
+                    val = float(num)
+                except ValueError:
+                    val = 0.0
                 if 1 <= val <= 600:
                     return True, val
-            except ValueError:
-                pass
         return True, RETRY_BASE_SEC
     return False, 0.0
 
@@ -793,6 +806,29 @@ def to_recommendation(c: dict, period_label: str) -> dict:
 
 # ── Analysis ───────────────────────────────────────────────────────────────────
 
+def _rollup_savings(recommendations: list[dict]) -> tuple[dict[str, float], float, str]:
+    """Per-currency positive-saving rollup — cross-currency sums are meaningless, so a
+    GBP saving is never added to a USD one. Returns (saving_by_currency, scalar_total,
+    scalar_currency); the scalar describes only the tenant's primary currency (the one
+    with the most recommendations, tie-broken by amount), never a mixed sum."""
+    by_currency: dict[str, float] = defaultdict(float)
+    counts:      dict[str, int]   = defaultdict(int)
+    for r in recommendations:
+        counts[r["currency"]] += 1
+        s = r["potentialSavings"]
+        if isinstance(s, (int, float)) and s > 0:
+            by_currency[r["currency"]] += s
+    saving_by_currency = {cur: round(v, 2) for cur, v in sorted(by_currency.items())}
+    if saving_by_currency:
+        currency = max(saving_by_currency, key=lambda k: (counts[k], saving_by_currency[k]))
+        total    = saving_by_currency[currency]
+    else:
+        total    = 0.0
+        currency = next((r["currency"] for r in recommendations
+                         if r["currency"] not in ("N/A", "")), "USD")
+    return saving_by_currency, total, currency
+
+
 def analyze(subs: list[dict], days: int, include_hw_refresh: bool, strict: bool) -> tuple[list[dict], dict]:
     now = datetime.now(timezone.utc)
     m_start, m_end, cm_start, cm_end, period_label = last_n_days(now, days)
@@ -951,28 +987,29 @@ def analyze(subs: list[dict], days: int, include_hw_refresh: bool, strict: bool)
         emit = [c for c in legacy if c["pv3_saving_mo"] is not None and c["pv3_saving_mo"] > 0]
 
     recommendations = [to_recommendation(c, period_label) for c in emit]
-    recommendations.sort(key=lambda r: -((r["potentialSavings"] or -1e18)))
-    total_save = sum(r["potentialSavings"] for r in recommendations
-                     if isinstance(r["potentialSavings"], (int, float)) and r["potentialSavings"] > 0)
-    currency = next((r["currency"] for r in recommendations if r["currency"] not in ("N/A", "")), "USD")
+    # Sort by currency first, then saving desc — never rank a GBP saving against a USD one.
+    recommendations.sort(key=lambda r: (r["currency"] or "", -((r["potentialSavings"] or -1e18))))
+    saving_by_currency, total_save, currency = _rollup_savings(recommendations)
 
     metadata = {
-        "script":                 SCRIPT_NAME,
-        "modernizationPath":      "PremiumV3Stable",
-        "window":                 period_label,
-        "windowDays":             days,
-        "subscriptionsScanned":   len(sub_summaries),
-        "dedicatedPlansScanned":  len(candidates),
-        "legacyPlansFound":       len(legacy),
-        "recommendations":        len(recommendations),
-        "includeHardwareRefresh": include_hw_refresh,
-        "estimatedMonthlySaving": round(total_save, 2),
-        "currency":               currency,
-        "tenantMedianDiscount":   avg_discount,
-        "strict":                 strict,
-        "failedSubscriptions":    failed,
+        "script":                           SCRIPT_NAME,
+        "modernizationPath":                "PremiumV3Stable",
+        "window":                           period_label,
+        "windowDays":                       days,
+        "subscriptionsScanned":             len(sub_summaries),
+        "dedicatedPlansScanned":            len(candidates),
+        "legacyPlansFound":                 len(legacy),
+        "recommendations":                  len(recommendations),
+        "includeHardwareRefresh":           include_hw_refresh,
+        "estimatedMonthlySaving":           round(total_save, 2),
+        "currency":                         currency,
+        "estimatedMonthlySavingByCurrency": saving_by_currency,
+        "tenantMedianDiscount":             avg_discount,
+        "strict":                           strict,
+        "failedSubscriptions":              failed,
     }
-    LOG.log(f"Modernization: {len(recommendations)} recommendation(s), ~{total_save:.2f} {currency}/mo")
+    _bits = ", ".join(f"{v:.2f} {k}" for k, v in saving_by_currency.items()) or "0"
+    LOG.log(f"Modernization: {len(recommendations)} recommendation(s), savings/mo: {_bits}")
     return recommendations, metadata
 
 
@@ -989,6 +1026,7 @@ def _empty_metadata(period_label, days, sub_summaries, strict, failed) -> dict:
         "includeHardwareRefresh": False,
         "estimatedMonthlySaving": 0.0,
         "currency":               "USD",
+        "estimatedMonthlySavingByCurrency": {},
         "tenantMedianDiscount":   {},
         "strict":                 strict,
         "failedSubscriptions":    failed,
