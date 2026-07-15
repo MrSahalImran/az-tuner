@@ -24,7 +24,12 @@ PER-RESOURCE CLASSIFICATION
   ORPHANED        no routing rules -> cannot pass traffic (clutter)           HIGH
   NO_BACKENDS     rules but every backend pool empty                          HIGH
   IDLE_NO_TRAFFIC rules + backends but zero traffic over the lookback window  MEDIUM
+  NAT_ONLY        no LB backends; only inbound NAT (jump-box) + zero traffic  MEDIUM
+  OUTBOUND_ONLY   no LB backends; only outbound (SNAT egress) + zero traffic  MEDIUM
   REVIEW_VMSS     looks idle but a VM Scale Set targets it (may be scaled 0)  MEDIUM
+  REVIEW_RECENT   looks orphaned but created/changed very recently / in-flight MEDIUM
+  REVIEW_REFERENCED a Traffic Manager / Front Door target points at it (DR?)  MEDIUM
+  KEEP_SYSTEM_MANAGED  AKS / platform-managed resource — never delete manually LOW
   KEEP_VETO       looks idle but a lock / protective / IaC tag applies        LOW
   (ACTIVE resources are not emitted.)
 
@@ -64,6 +69,8 @@ MAX_RETRIES        = 6
 RETRY_BASE_SEC     = 15.0
 
 METRIC_RETENTION_DAYS = 90   # platform metrics retention ceiling for P1D rollups
+RECENT_ACTIVITY_DAYS  = 7    # a HIGH-confidence delete on a resource created/changed within
+                             # this window is downgraded to REVIEW — it may be mid-deployment.
 
 # Tags that mean "leave it alone" (hard veto) and "managed by code" (hard veto).
 PROTECT_TAG_TOKENS = {
@@ -158,13 +165,26 @@ def _is_throttled(stderr: str, result: Any) -> tuple[bool, float]:
     if result and isinstance(result, dict):
         combined += json.dumps(result.get("error", {})).lower()
     if "429" in combined or "too many requests" in combined or "retryableexception" in combined:
-        for token in combined.split():
-            try:
-                val = float(token.rstrip(".,;"))
+        # Trust only an EXPLICIT retry-after hint — never the literal status code "429"
+        # (or any stray number in the message), which could produce a ~429s backoff.
+        for kw in ("retry-after", "retry after", "retryafter", "retry in", "try again in"):
+            idx = combined.find(kw)
+            if idx == -1:
+                continue
+            window = combined[idx + len(kw): idx + len(kw) + 24]
+            num, started = "", False              # first number after the hint, junk-tolerant
+            for ch in window:
+                if ch.isdigit() or (ch == "." and started):
+                    num, started = num + ch, True
+                elif started:
+                    break
+            if num:
+                try:
+                    val = float(num)
+                except ValueError:
+                    val = 0.0
                 if 1 <= val <= 600:
                     return True, val
-            except ValueError:
-                pass
         return True, RETRY_BASE_SEC
     return False, 0.0
 
@@ -260,6 +280,19 @@ def tag_vetoes(resource: dict) -> tuple[list[str], list[str]]:
         if k in tags:
             notes.append(f"{k}={tags[k]}")
     return vetoes, notes
+
+
+def _is_aks_managed(resource: dict) -> bool:
+    """True if this LB / App Gateway is an AKS-managed *system* resource: it lives in an
+    AKS node resource group (MC_*), is the cluster's 'kubernetes' / 'kubernetes-internal'
+    load balancer, or carries an aks-managed tag. Such resources are owned by the AKS
+    control plane and must never be deleted manually — they can look idle / empty during
+    node scale-to-zero, which would otherwise read as ORPHANED / NO_BACKENDS."""
+    if (resource.get("resourceGroup") or "").upper().startswith("MC_"):
+        return True
+    if (resource.get("name") or "").lower() in ("kubernetes", "kubernetes-internal"):
+        return True
+    return any(k.startswith("aks-managed") for k in tags_of(resource))
 
 
 # ── Azure Monitor metrics ───────────────────────────────────────────────────—
@@ -456,6 +489,153 @@ def vmss_targeted_pool_ids(sub_id: str) -> set[str]:
     return targets
 
 
+def resource_activity_times(sub_id: str) -> dict[str, tuple[str, str]]:
+    """{resource_id_lower: (createdTime, changedTime)} for every LB + App Gateway in the
+    subscription, via the ARM resources collection with $expand=createdTime,changedTime
+    (the network provider's own GET does not surface these). Best-effort: returns {} on
+    failure, and the caller then simply skips the recency downgrade (prior behaviour)."""
+    out: dict[str, tuple[str, str]] = {}
+    api = "api-version=2021-04-01&$expand=createdTime,changedTime"
+    for rtype in ("Microsoft.Network/loadBalancers", "Microsoft.Network/applicationGateways"):
+        url = (f"https://management.azure.com/subscriptions/{sub_id}/resources"
+               f"?{api}&$filter=resourceType eq '{rtype}'")
+        pages = 0
+        while url and pages < 20:
+            page = az(["rest", "--method", "get", "--url", url],
+                      subscription_id=sub_id, quiet=True)
+            if not page:
+                break
+            for r in page.get("value", []):
+                rid = (r.get("id") or "").lower()
+                if rid:
+                    out[rid] = (r.get("createdTime") or "", r.get("changedTime") or "")
+            url = page.get("nextLink")
+            pages += 1
+    return out
+
+
+# ── Inbound-reference detection (Traffic Manager / Front Door) ────────────────
+# A public LB / App Gateway can receive traffic INDIRECTLY: a Traffic Manager endpoint
+# or a Front Door origin points at its public IP (by resource id, IP, or FQDN). Such a
+# resource often shows ZERO direct traffic — classically a DR / failover / standby
+# endpoint — so "idle" here is a false positive that must NOT be counted as recoverable
+# savings or recommended for deletion. We resolve this cross-subscription with two
+# tenant-wide Azure Resource Graph queries (via az rest — no CLI extension needed).
+
+def _resource_graph(query: str) -> list[dict]:
+    """Run a Resource Graph KQL query tenant-wide and return all rows (objectArray).
+    Best-effort: [] on failure. Handles skip-token paging."""
+    url = ("https://management.azure.com/providers/Microsoft.ResourceGraph/resources"
+           "?api-version=2022-10-01")
+    rows: list[dict] = []
+    skip = None
+    for _ in range(50):                                    # paging guard
+        opts: dict[str, Any] = {"resultFormat": "objectArray", "$top": 1000}
+        if skip:
+            opts["$skipToken"] = skip
+        page = az(["rest", "--method", "post", "--url", url,
+                   "--body", json.dumps({"query": query, "options": opts})], quiet=True)
+        if not page:
+            break
+        rows.extend(page.get("data") or [])
+        skip = page.get("$skipToken")
+        if not skip:
+            break
+    return rows
+
+
+def collect_inbound_references() -> set[str]:
+    """Tenant-wide set of lowercased strings that a Traffic Manager endpoint or Front Door
+    origin uses to point at a backend: endpoint FQDNs / target-resource-ids, classic Front
+    Door backend addresses, and AFD origin host names / azureOrigin ids."""
+    query = ("Resources | where type in~ ("
+             "'microsoft.network/trafficmanagerprofiles',"
+             "'microsoft.network/frontdoors',"
+             "'microsoft.cdn/profiles/origingroups/origins') "
+             "| project type, properties")
+    refs: set[str] = set()
+    for row in _resource_graph(query):
+        t = (row.get("type") or "").lower()
+        props = row.get("properties") or {}
+        if t.endswith("trafficmanagerprofiles"):
+            for ep in props.get("endpoints") or []:
+                for src in (ep.get("properties") or {}, ep):
+                    for k in ("target", "targetResourceId"):
+                        v = src.get(k)
+                        if v:
+                            refs.add(str(v).lower())
+        elif t.endswith("frontdoors"):
+            for bp in props.get("backendPools") or []:
+                bpp = bp.get("properties") or bp
+                for be in bpp.get("backends") or []:
+                    v = be.get("address")
+                    if v:
+                        refs.add(str(v).lower())
+        elif t.endswith("origins"):
+            v = props.get("hostName")
+            if v:
+                refs.add(str(v).lower())
+            azo = (props.get("azureOrigin") or {}).get("id")
+            if azo:
+                refs.add(str(azo).lower())
+    return refs
+
+
+def collect_public_ip_map() -> dict[str, tuple[str, str]]:
+    """{public_ip_resource_id_lower: (ip_address_lower, fqdn_lower)} for every public IP
+    in the tenant — used to translate an LB/AGW frontend into the IP / FQDN a Traffic
+    Manager or Front Door target would reference."""
+    query = ("Resources | where type =~ 'microsoft.network/publicipaddresses' "
+             "| project id, ip=tostring(properties.ipAddress), "
+             "fqdn=tostring(properties.dnsSettings.fqdn)")
+    out: dict[str, tuple[str, str]] = {}
+    for row in _resource_graph(query):
+        rid = (row.get("id") or "").lower()
+        if rid:
+            out[rid] = ((row.get("ip") or "").lower(), (row.get("fqdn") or "").lower())
+    return out
+
+
+def mark_referenced(resources: list[dict]) -> int:
+    """Flag each LB / App Gateway that a Traffic Manager endpoint or Front Door origin
+    points at (by public-IP resource id, IP address, or FQDN). Sets c['referenced'] and
+    c['ref_hits']. Returns the count flagged. Best-effort — a Resource Graph failure just
+    leaves everything unflagged (prior behaviour)."""
+    if not resources:
+        return 0
+    refs = collect_inbound_references()
+    if not refs:
+        return 0
+    pip_map = collect_public_ip_map()
+    n = 0
+    for c in resources:
+        match: set[str] = set()
+        for pid in c.get("public_ip_ids") or []:
+            pid_l = pid.lower()
+            match.add(pid_l)
+            ip, fqdn = pip_map.get(pid_l, ("", ""))
+            if ip:
+                match.add(ip)
+            if fqdn:
+                match.add(fqdn)
+        hits = sorted(match & refs)
+        if hits:
+            c["referenced"] = True
+            c["ref_hits"] = hits
+            n += 1
+    return n
+
+
+def _public_ip_ids(resource: dict) -> list[str]:
+    """Public-IP resource ids attached to a resource's frontend IP configurations."""
+    ids: list[str] = []
+    for fe in resource.get("frontendIPConfigurations") or []:
+        pip = (fe.get("publicIPAddress") or {}).get("id")
+        if pip:
+            ids.append(pip)
+    return ids
+
+
 def parse_lb(lb: dict, sub: dict) -> dict:
     sku       = lb.get("sku") or {}
     sku_name  = (sku.get("name") or "Unknown")
@@ -483,10 +663,14 @@ def parse_lb(lb: dict, sub: dict) -> dict:
         "exposure":       "Public" if has_public else "Internal",
         "rules":          len(lb.get("loadBalancingRules") or []),
         "nat_rules":      len(lb.get("inboundNatRules") or []),
+        "nat_pools":      len(lb.get("inboundNatPools") or []),
         "outbound_rules": len(lb.get("outboundRules") or []),
         "backend_pools":  len(pools),
         "backend_members": members,
         "operational_state": "-",
+        "provisioning_state": lb.get("provisioningState") or "",
+        "system_managed": "AKS" if _is_aks_managed(lb) else "",
+        "public_ip_ids":  _public_ip_ids(lb),
         "is_v1":          False,
         "tags_veto":      vetoes,
         "tags_note":      notes,
@@ -518,10 +702,14 @@ def parse_appgw(agw: dict, sub: dict) -> dict:
         "exposure":       "-",
         "rules":          len(agw.get("requestRoutingRules") or []),
         "nat_rules":      0,
+        "nat_pools":      0,
         "outbound_rules": 0,
         "backend_pools":  len(pools),
         "backend_members": members,
         "operational_state": agw.get("operationalState") or "Unknown",
+        "provisioning_state": agw.get("provisioningState") or "",
+        "system_managed": "AKS" if _is_aks_managed(agw) else "",
+        "public_ip_ids":  _public_ip_ids(agw),
         "is_v1":          is_v1,
         "tags_veto":      vetoes,
         "tags_note":      notes,
@@ -547,18 +735,39 @@ def classify_lb(c: dict, lookback: int) -> bool:
                             if traffic_known else
                             ("Basic SKU — no metrics" if c["is_basic"] else "metric read failed"))
 
-    if c["rules"] == 0 and c["nat_rules"] == 0 and c["outbound_rules"] == 0:
+    # Inbound NAT (rules / pools) and outbound (SNAT) rules are traffic-carrying paths
+    # that exist even when every load-balancing backend pool is empty — a NAT jump-box
+    # (RDP/SSH to a VM or VMSS) or a dedicated egress LB. Such an LB is NOT orphaned and
+    # must never be a HIGH auto-delete: deleting it severs admin access or internet
+    # egress. Both therefore block ORPHANED and NO_BACKENDS; an idle one with no LB
+    # backends surfaces as NAT_ONLY / OUTBOUND_ONLY (review, not delete).
+    has_nat = bool(c["nat_rules"] or c["nat_pools"])
+    has_outbound = bool(c["outbound_rules"])
+    if c["rules"] == 0 and not has_nat and not has_outbound:
         c["category"]   = "ORPHANED"
         c["confidence"] = "HIGH"
         c["recommendation"] = "DELETE — no rules; cannot pass traffic (clutter)"
-    elif c["backend_members"] == 0:
+    elif c["backend_members"] == 0 and not has_nat and not has_outbound:
         c["category"]   = "NO_BACKENDS"
         c["confidence"] = "HIGH"
         c["recommendation"] = "DELETE/REVIEW — rules present but no backend targets"
     elif traffic_known and traffic == 0:
-        c["category"]   = "IDLE_NO_TRAFFIC"
-        c["confidence"] = "MEDIUM"
-        c["recommendation"] = f"REVIEW — zero traffic in {lookback}d; confirm not DR/standby"
+        if c["backend_members"] == 0 and has_nat:
+            c["category"]   = "NAT_ONLY"
+            c["confidence"] = "MEDIUM"
+            c["recommendation"] = (f"REVIEW — no load-balancing backends; only inbound NAT "
+                                   f"(jump-box / RDP-SSH) and zero traffic in {lookback}d. "
+                                   f"Confirm no admin access relies on it before deleting.")
+        elif c["backend_members"] == 0 and has_outbound:
+            c["category"]   = "OUTBOUND_ONLY"
+            c["confidence"] = "MEDIUM"
+            c["recommendation"] = (f"REVIEW — no load-balancing backends; only outbound (SNAT "
+                                   f"egress) rules and zero traffic in {lookback}d. Confirm no "
+                                   f"workload relies on it for internet egress before deleting.")
+        else:
+            c["category"]   = "IDLE_NO_TRAFFIC"
+            c["confidence"] = "MEDIUM"
+            c["recommendation"] = f"REVIEW — zero traffic in {lookback}d; confirm not DR/standby"
     else:
         c["category"]   = "ACTIVE"
         c["confidence"] = "-"
@@ -598,8 +807,18 @@ def classify_appgw(c: dict, lookback: int) -> bool:
 
 
 def _apply_vetoes(c: dict) -> None:
-    """Downgrade a delete-candidate when a safety signal applies (lock / tag / VMSS)."""
+    """Downgrade a delete-candidate when a safety signal applies (AKS / lock / tag / VMSS).
+    Idempotent — runs at classify time and again after the lock check."""
     c.setdefault("detected_category", c["category"])
+    # System-managed (AKS) wins over everything: never recommend deleting it.
+    if c.get("system_managed"):
+        c["confidence"] = "LOW"
+        c["vetoes"] = [f"{c['system_managed']}-managed system resource — do not delete manually"]
+        c["recommendation"] = (f"KEEP — {c['system_managed']}-managed system resource "
+                               f"(looked idle: {c['detected_category']}); owned by the platform, "
+                               f"delete only by removing the parent service")
+        c["category"] = "KEEP_SYSTEM_MANAGED"
+        return
     all_vetoes = list(c.get("tags_veto", []))
     if c.get("locks"):
         all_vetoes.append(f"resource lock ({', '.join(c['locks'])})")
@@ -617,6 +836,73 @@ def _apply_vetoes(c: dict) -> None:
                               f"  (looked idle: {c['detected_category']}); " \
                               "confirm the scale set is decommissioned first"
         c["category"] = "REVIEW_VMSS"
+
+
+def _parse_arm_time(s: str | None) -> datetime | None:
+    """Parse an ARM createdTime/changedTime (ISO-8601, possibly with a trailing 'Z' and
+    up to 7 fractional-second digits) into an aware datetime, or None if unparseable."""
+    if not s:
+        return None
+    t = s.strip()
+    if t.endswith("Z"):
+        t = t[:-1] + "+00:00"
+    if "." in t:                                   # clamp >6 fractional digits for fromisoformat
+        base, frac = t.split(".", 1)
+        digits = ""
+        for ch in frac:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        t = f"{base}.{digits[:6]}{frac[len(digits):]}"
+    try:
+        dt = datetime.fromisoformat(t)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _apply_recency(c: dict, now: datetime) -> None:
+    """Downgrade a HIGH-confidence hard-delete (ORPHANED / NO_BACKENDS) when the resource
+    was created or last modified within RECENT_ACTIVITY_DAYS, or is still provisioning —
+    it may be mid-deployment (backends not attached yet), not truly abandoned. Leaves any
+    other category untouched (a real veto already downgraded it)."""
+    if c["category"] not in ("ORPHANED", "NO_BACKENDS"):
+        return
+    state = (c.get("provisioning_state") or "").lower()
+    in_flight = state in ("updating", "creating", "deleting")
+    ts = max((t for t in (_parse_arm_time(c.get("created_time")),
+                          _parse_arm_time(c.get("changed_time"))) if t), default=None)
+    age = (now - ts).total_seconds() / 86400.0 if ts else None
+    recent = age is not None and age <= RECENT_ACTIVITY_DAYS
+    if not (recent or in_flight):
+        return
+    c.setdefault("detected_category", c["category"])
+    when = (f"created/modified {age:.1f}d ago" if recent
+            else f"still provisioning (state={c.get('provisioning_state')})")
+    c["confidence"] = "MEDIUM"
+    c["recommendation"] = (f"REVIEW — looks {c['detected_category']} but {when}; may be mid-"
+                           f"deployment. Confirm it is not under active build before deleting.")
+    c["category"] = "REVIEW_RECENT"
+
+
+def _apply_referenced(c: dict) -> None:
+    """Downgrade an ORPHANED / NO_BACKENDS / IDLE_NO_TRAFFIC candidate that a Traffic
+    Manager endpoint or Front Door origin points at: it may receive traffic indirectly or
+    be a DR / failover target that legitimately shows zero DIRECT traffic. Removes it from
+    the delete path AND the recoverable-savings rollup (-> REVIEW_REFERENCED, MEDIUM)."""
+    if not c.get("referenced"):
+        return
+    if c["category"] not in ("ORPHANED", "NO_BACKENDS", "IDLE_NO_TRAFFIC"):
+        return
+    c.setdefault("detected_category", c["category"])
+    hits = ", ".join(c.get("ref_hits", [])[:3]) or "an external service"
+    c["confidence"] = "MEDIUM"
+    c["recommendation"] = (f"REVIEW — a Traffic Manager / Front Door target points at this "
+                           f"resource ({hits}); it may receive traffic indirectly or be a DR / "
+                           f"failover endpoint (looked idle: {c['detected_category']}). Confirm it "
+                           f"is truly unused before deleting.")
+    c["category"] = "REVIEW_REFERENCED"
 
 
 # ── Phase 1: discovery + config classification ───────────────────────────────
@@ -643,12 +929,22 @@ def discover_subscription(sub: dict, do_lb: bool, do_agw: bool) -> dict:
         n_agw = len(agws)
         candidates += [parse_appgw(a, sub) for a in agws]
 
+    # Created / last-modified timestamps (best-effort) to spare freshly-provisioned or
+    # in-flight resources from a HIGH-confidence delete (see _apply_recency).
+    act_times = resource_activity_times(sub["id"]) if candidates else {}
+    for c in candidates:
+        c["created_time"], c["changed_time"] = act_times.get(c["resource_id"].lower(), ("", ""))
+
     for c in candidates:
         if c["type"] == "LoadBalancer":
-            c["needs_metric"] = (
-                not c["is_basic"]
-                and (c["rules"] or c["nat_rules"] or c["outbound_rules"])
-                and c["backend_members"] > 0
+            # Measure traffic whenever config can't already condemn the LB: a live
+            # load-balancing path (rules + members) OR any inbound NAT (rules/pools) OR
+            # outbound (SNAT) path — the last two forward even with empty backend pools.
+            # A read is skipped only for Basic SKUs and config-decided ORPHANED /
+            # NO_BACKENDS.
+            c["needs_metric"] = (not c["is_basic"]) and bool(
+                (c["backend_members"] > 0 and c["rules"])
+                or c["nat_rules"] or c["nat_pools"] or c["outbound_rules"]
             )
         else:  # ApplicationGateway
             c["needs_metric"] = c["rules"] > 0 and c["backend_members"] > 0
@@ -668,8 +964,10 @@ def last_n_days(now: datetime, days: int) -> tuple[str, str, str]:
 
 # ── Recommendation mapping ────────────────────────────────────────────────────
 
-# Categories whose billed cost is genuinely recoverable (safe-to-delete intent).
-# KEEP_VETO (do not delete) and REVIEW_VMSS (conditional) are NOT counted as savings.
+# Categories whose billed cost is genuinely recoverable (safe-to-delete intent). All the
+# review / keep categories — KEEP_VETO, KEEP_SYSTEM_MANAGED, REVIEW_VMSS, REVIEW_RECENT,
+# REVIEW_REFERENCED, NAT_ONLY, OUTBOUND_ONLY (each a live or conditional path) — are NOT
+# counted as savings.
 RECOVERABLE_CATEGORIES = {"ORPHANED", "NO_BACKENDS", "IDLE_NO_TRAFFIC"}
 CONFIDENCE_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2, "-": 3}
 
@@ -688,9 +986,9 @@ def _action_for(c: dict) -> str:
     t = _type_slug(c)
     if cat in ("ORPHANED", "NO_BACKENDS"):
         return f"delete_{t}"
-    if cat == "KEEP_VETO":
+    if cat in ("KEEP_VETO", "KEEP_SYSTEM_MANAGED"):
         return f"keep_{t}"
-    return f"review_{t}"          # IDLE_NO_TRAFFIC, REVIEW_VMSS
+    return f"review_{t}"          # IDLE_NO_TRAFFIC, NAT_ONLY, OUTBOUND_ONLY, REVIEW_VMSS/RECENT/REFERENCED
 
 
 def _description(c: dict, days: int, lookback: int) -> str:
@@ -710,10 +1008,34 @@ def _description(c: dict, days: int, lookback: int) -> str:
     elif cat == "IDLE_NO_TRAFFIC":
         base = (f"{typ} '{name}' ({sku}) has rules and backends but carried zero traffic over the "
                 f"last {lookback} days. Review and confirm it is not DR/standby before deleting.")
+    elif cat == "NAT_ONLY":
+        base = (f"{typ} '{name}' ({sku}) has no load-balancing backend targets — it exists only to "
+                f"forward inbound NAT (jump-box / RDP-SSH) ports to specific instances, and carried "
+                f"zero traffic over the last {lookback} days. Deleting it removes that admin-access "
+                f"path; confirm nothing relies on it before deleting.")
+    elif cat == "OUTBOUND_ONLY":
+        base = (f"{typ} '{name}' ({sku}) has no load-balancing backend targets — it exists only to "
+                f"provide outbound (SNAT) internet egress, and carried zero traffic over the last "
+                f"{lookback} days. Deleting it removes that egress path; confirm no workload relies "
+                f"on it before deleting.")
     elif cat == "REVIEW_VMSS":
         base = (f"{typ} '{name}' ({sku}) looks idle (was {c.get('detected_category')}) but a VM "
                 f"Scale Set targets its backend pool (may be scaled to 0). Review — confirm the "
                 f"scale set is decommissioned before deleting.")
+    elif cat == "REVIEW_RECENT":
+        base = (f"{typ} '{name}' ({sku}) looks {c.get('detected_category')} but was created or "
+                f"modified very recently (or is still provisioning) — it may be mid-deployment with "
+                f"backends not yet attached. Review before deleting; do not delete an active build.")
+    elif cat == "REVIEW_REFERENCED":
+        base = (f"{typ} '{name}' ({sku}) looks {c.get('detected_category')} by its own metrics, but "
+                f"a Traffic Manager endpoint or Front Door origin points at it "
+                f"({', '.join(c.get('ref_hits', [])[:3]) or 'external service'}). It may receive "
+                f"traffic indirectly or be a DR / failover target — confirm it is truly unused "
+                f"before deleting; not counted as recoverable.")
+    elif cat == "KEEP_SYSTEM_MANAGED":
+        base = (f"{typ} '{name}' ({sku}) is an AKS / platform-managed system resource (it may look "
+                f"idle during node scale-to-zero). Do NOT delete it directly — it is owned by its "
+                f"parent service and is removed by deleting that service.")
     elif cat == "KEEP_VETO":
         base = (f"{typ} '{name}' ({sku}) looks idle (was {c.get('detected_category')}) but a safety "
                 f"veto applies ({'; '.join(c.get('vetoes', [])) or 'protected'}). "
@@ -740,7 +1062,8 @@ def to_recommendation(c: dict, days: int, lookback: int, cost_window: str) -> di
     monthly = round(cost * 30.0 / days, 2) if recoverable else 0.0
     delete_ids = [c["resource_id"]] if cat in ("ORPHANED", "NO_BACKENDS") else []
     target_state = ("removed" if cat in ("ORPHANED", "NO_BACKENDS")
-                    else "retained" if cat == "KEEP_VETO" else "review")
+                    else "retained" if cat in ("KEEP_VETO", "KEEP_SYSTEM_MANAGED")
+                    else "review")
 
     return {
         "subscriptionId":   c["sub_id"],
@@ -755,10 +1078,12 @@ def to_recommendation(c: dict, days: int, lookback: int, cost_window: str) -> di
             "exposure":         c["exposure"],
             "rules":            c["rules"],
             "natRules":         c["nat_rules"],
+            "natPools":         c["nat_pools"],
             "outboundRules":    c["outbound_rules"],
             "backendPools":     c["backend_pools"],
             "backendMembers":   c["backend_members"],
             "operationalState": c["operational_state"],
+            "provisioningState": c.get("provisioning_state", ""),
             "trafficKnown":     c.get("traffic_known", False),
             "trafficTotal":     c.get("traffic_total"),
         },
@@ -778,6 +1103,7 @@ def to_recommendation(c: dict, days: int, lookback: int, cost_window: str) -> di
             "recommendationNote": c.get("recommendation", ""),
             "trafficDisplay":     c.get("traffic_display"),
             "lookbackDays":       lookback,
+            "referencedBy":       c.get("ref_hits", []),
             "vetoes":             c.get("vetoes", []),
             "tagNotes":           c.get("tags_note", []),
             "resourceGroup":      c["resource_group"],
@@ -821,6 +1147,11 @@ def analyze(subs: list[dict], do_lb: bool, do_agw: bool, days: int, lookback: in
                     raise
     LOG.log(f"Phase 1 done — {len(resources)} resource(s) discovered.")
 
+    # ── Phase 1.5: inbound references (Traffic Manager / Front Door) ──────────
+    n_ref = mark_referenced(resources)
+    if n_ref:
+        LOG.log(f"Inbound-reference check: {n_ref} resource(s) are a Traffic Manager / Front Door target.")
+
     # ── Phase 2: traffic metrics (only where config can't decide) ────────────
     need_metric = [r for r in resources if r.get("needs_metric")]
     if need_metric:
@@ -848,6 +1179,8 @@ def analyze(subs: list[dict], do_lb: bool, do_agw: bool, days: int, lookback: in
         keep = classify_lb(r, lookback) if r["type"] == "LoadBalancer" else classify_appgw(r, lookback)
         r.setdefault("locks", [])
         if keep:
+            _apply_referenced(r)     # a TM / Front Door target points at it -> not idle, not deletable
+            _apply_recency(r, now)   # spare freshly-provisioned / in-flight resources from HIGH delete
             flagged.append(r)
 
     # ── Phase 4: lock veto (only flagged candidates) ─────────────────────────
