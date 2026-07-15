@@ -8,8 +8,9 @@ loadbalancer/loadbalancer_recommendations.py and appservice/appservice_recommend
 
 LEAF SCRIPTS (registry — add a new one by appending to PIPELINE)
 ---------------------------------------------------------------
-  sql_cleaner_json.py  -> factorKey "cleaner_asd_database"
-  (future: sql_rightsizer_json.py, … — just add a PIPELINE entry)
+  sql_cleaner_json.py  -> factorKey "cleaner_asd_database"      (databases + elastic pools)
+  sql_cleaner_mi.py    -> factorKey "cleaner_asmid_database"    (managed instances)
+  (future: sql_mi_rightsizer.py, … — just add a PIPELINE entry)
 
 DESIGN
 ------
@@ -50,6 +51,12 @@ PIPELINE = [
         "file":      "sql_cleaner_json.py",
         "factorKey": "cleaner_asd_database",
         "out":       "sql_cleaner.json",
+        "flags":     [],
+    },
+    {
+        "file":      "sql_cleaner_mi.py",
+        "factorKey": "cleaner_asmid_database",
+        "out":       "sql_cleaner_mi.json",
         "flags":     [],
     },
 ]

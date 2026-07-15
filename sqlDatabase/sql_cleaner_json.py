@@ -27,12 +27,14 @@ PER-RESOURCE CLASSIFICATION
     IDLE  members present but ~no work over the window                    MEDIUM
   (ACTIVE resources are not emitted.)
 
-GUARDRAILS (excluded, never recommended): TOO_NEW, GEO_SECONDARY,
+GUARDRAILS (excluded, never recommended): TOO_NEW, INSUFFICIENT_DATA, DR_MEMBER,
 DR_CHECK_FAILED, NO_DATA, METRICS_ERROR — surfaced as counts in category metadata.
-The GEO_SECONDARY / DR_CHECK_FAILED guardrail applies to BOTH standalone databases
-AND elastic pools: a pool on a failover-group standby server, or whose members are
-geo-replication secondaries, is passive DR (reads ~0 activity) and is never
-recommended for deletion.
+The DR_MEMBER / DR_CHECK_FAILED guardrail applies to BOTH standalone databases AND
+elastic pools: any database (or pool member) that participates in a geo-replication /
+failover-group topology in EITHER role — primary or secondary — is DR infrastructure
+and is never recommended for deletion (an idle-looking FG/geo PRIMARY is protected too,
+not just the secondary). INSUFFICIENT_DATA excludes resources whose window carries too
+few days of metrics to judge confidently.
 
 USAGE
 -----
@@ -74,6 +76,12 @@ DEAD_PCT          = 1.0
 IDLE_ACTIVITY_PCT = 5.0
 IDLE_WRITE_PCT    = 1.0
 IDLE_SESSIONS_MAX = 5
+
+# Minimum metric coverage (fraction of window days that must carry data) to make a
+# confident DEAD/IDLE call. Below this the resource is excluded as INSUFFICIENT_DATA:
+# a recently created/restored or mostly-paused DB emits too few days to judge, and it
+# may also lack a reliable creationDate (so the TOO_NEW check alone cannot catch it).
+MIN_COVERAGE_FRAC = 0.8
 
 BASE_METRICS = ["cpu_percent", "log_write_percent", "sessions_count", "connection_successful"]
 POOL_BASE_METRICS = ["cpu_percent", "log_write_percent", "sessions_count"]
@@ -165,13 +173,26 @@ def _is_throttled(stderr: str, result: Any) -> tuple[bool, float]:
     if result and isinstance(result, dict):
         combined += json.dumps(result.get("error", {})).lower()
     if "429" in combined or "too many requests" in combined or "retryableexception" in combined:
-        for token in combined.split():
-            try:
-                val = float(token.rstrip(".,;"))
+        # Trust only an EXPLICIT retry-after hint — never the literal status code "429"
+        # (or any stray number in the message), which could produce a ~429s backoff.
+        for kw in ("retry-after", "retry after", "retryafter", "retry in", "try again in"):
+            idx = combined.find(kw)
+            if idx == -1:
+                continue
+            window = combined[idx + len(kw): idx + len(kw) + 24]
+            num, started = "", False              # first number after the hint, junk-tolerant
+            for ch in window:
+                if ch.isdigit() or (ch == "." and started):
+                    num, started = num + ch, True
+                elif started:
+                    break
+            if num:
+                try:
+                    val = float(num)
+                except ValueError:
+                    val = 0.0
                 if 1 <= val <= 600:
                     return True, val
-            except ValueError:
-                pass
         return True, RETRY_BASE_SEC
     return False, 0.0
 
@@ -381,11 +402,14 @@ def fetch_signals(db: dict, start_iso: str, end_iso: str) -> dict | None:
     }
 
 
-def classify(sig: dict | None) -> tuple[str, str]:
+def classify(sig: dict | None, min_cov: int = 1) -> tuple[str, str]:
     if sig is None:
         return "METRICS_ERROR", "metric fetch failed"
     if sig["coverage"] == 0:
         return "NO_DATA", "no metrics emitted in window"
+    if sig["coverage"] < min_cov:
+        return "INSUFFICIENT_DATA", (f"only {int(sig['coverage'])} day(s) of metrics "
+                                     f"(< {min_cov} required for a confident call)")
     a, w, s, c = sig["activity"], sig["writes"], sig["sessions"], sig["conns"]
     if s == 0 and c == 0 and a < DEAD_PCT and w < DEAD_PCT:
         return "DEAD", "0 sessions, 0 connections, ~0% activity/writes"
@@ -419,40 +443,48 @@ def fetch_pool_signals(pool: dict, start_iso: str, end_iso: str) -> dict | None:
     }
 
 
-def classify_pool(members: int, sig: dict | None) -> tuple[str, str]:
+def classify_pool(members: int, sig: dict | None, min_cov: int = 1) -> tuple[str, str]:
     if members == 0:
         return "EMPTY", "0 databases — pool capacity is 100% wasted"
     if sig is None:
         return "METRICS_ERROR", "metric fetch failed"
     if sig["coverage"] == 0:
         return "NO_DATA", "no metrics emitted in window"
+    if sig["coverage"] < min_cov:
+        return "INSUFFICIENT_DATA", (f"only {int(sig['coverage'])} day(s) of metrics "
+                                     f"(< {min_cov} required for a confident call)")
     a, w, s = sig["activity"], sig["writes"], sig["sessions"]
     if a < IDLE_ACTIVITY_PCT and w < IDLE_WRITE_PCT:
         return "IDLE", f"{members} member(s), activity {a:.1f}%, writes {w:.1f}%, sessions {int(s)}"
     return "ACTIVE", f"{members} member(s), activity {a:.1f}%, writes {w:.1f}%, sessions {int(s)}"
 
 
-def is_geo_secondary(db: dict) -> bool | None:
+def is_dr_member(db: dict) -> bool | None:
+    """Does this database participate in a geo-replication / failover-group topology in
+    EITHER role? Returns True if it has ANY replication link (primary OR secondary),
+    False if it is a standalone database with no links, None if the check could not be
+    performed (fail-safe: the caller excludes on None). Protecting the PRIMARY as well as
+    the secondary prevents recommending deletion of a DR/FG member that merely reads idle
+    — deleting a geo/FG primary silently breaks the failover pair and its listener."""
     links = az(["sql", "db", "replica", "list-links",
                 "--resource-group", db["resourceGroup"],
                 "--server", db["server"], "--name", db["name"]],
                subscription_id=db["subscriptionId"], quiet=True)
     if links is None:
         return None
-    for link in links:
-        if "secondary" in (link.get("role") or "").lower():
-            return True
-    return False
+    return bool(links)
 
 
 def pool_is_geo_secondary(pool: dict) -> bool | None:
     """Is this elastic pool part of a DR / geo-replication topology?
-    True = it is a secondary (KEEP), False = not, None = could-not-determine
+    True = it is a DR member (KEEP), False = not, None = could-not-determine
     (fail-safe exclude). An elastic pool is not itself geo-replicated — its member
-    databases are — so, mirroring is_geo_secondary at pool granularity, we check:
+    databases are — so, mirroring is_dr_member at pool granularity, we check:
       1) whether the pool's SERVER hosts any failover group in Secondary role
          (covers member pools AND empty pools sitting on a standby server), then
-      2) whether any member database is an active geo-replication secondary."""
+      2) whether any member database participates in geo-replication in EITHER role
+         (primary or secondary) — a geo/FG PRIMARY member is DR too, not just a
+         secondary."""
     rg, srv, sub = pool["resourceGroup"], pool["server"], pool["subscriptionId"]
     # 1) Failover groups on the server. A Secondary-role group means the whole
     #    server is a DR standby — nothing on it should be recommended for deletion.
@@ -463,7 +495,9 @@ def pool_is_geo_secondary(pool: dict) -> bool | None:
     for fg in fgs:
         if "secondary" in (fg.get("replicationRole") or "").lower():
             return True
-    # 2) Active geo-replication without a failover group: inspect member databases.
+    # 2) Geo-replication (with or without a failover group): inspect member databases.
+    #    ANY replica link (primary OR secondary) marks the member — and thus the pool —
+    #    as DR infrastructure, so an idle-looking geo/FG PRIMARY pool is protected too.
     dbs = az(["sql", "elastic-pool", "list-dbs",
               "--resource-group", rg, "--server", srv, "--name", pool["name"]],
              subscription_id=sub, quiet=True)
@@ -475,9 +509,8 @@ def pool_is_geo_secondary(pool: dict) -> bool | None:
                    subscription_id=sub, quiet=True)
         if links is None:
             return None
-        for link in links:
-            if "secondary" in (link.get("role") or "").lower():
-                return True
+        if links:
+            return True
     return False
 
 
@@ -702,6 +735,7 @@ def pool_to_recommendation(c: dict, days: int, window: str) -> dict:
 
 def analyze(args: argparse.Namespace, strict: bool) -> tuple[list[dict], dict]:
     days = args.days
+    min_cov = max(1, int(round(MIN_COVERAGE_FRAC * days)))
     now = datetime.now(timezone.utc)
     start_iso, end_iso, start_date, end_date, window = last_n_days(now, days)
     start_dt = now - timedelta(days=days)
@@ -759,7 +793,7 @@ def analyze(args: argparse.Namespace, strict: bool) -> tuple[list[dict], dict]:
 
         def scan(db: dict) -> dict:
             sig = fetch_signals(db, start_iso, end_iso)
-            status, reason = classify(sig)
+            status, reason = classify(sig, min_cov)
             with dlock:
                 done[0] += 1
                 if done[0] % 25 == 0 or done[0] == len(dbs):
@@ -774,7 +808,7 @@ def analyze(args: argparse.Namespace, strict: bool) -> tuple[list[dict], dict]:
                     "sub_name": d["sub_name"], "subscriptionId": d["subscriptionId"],
                     "resourceGroup": d["resourceGroup"], "location": d["location"],
                     "skuName": d["skuName"], "tier": d["tier"]}
-            if d["status"] in ("NO_DATA", "METRICS_ERROR"):
+            if d["status"] in ("NO_DATA", "METRICS_ERROR", "INSUFFICIENT_DATA"):
                 excluded.append({**base, "reason": d["status"], "detail": d["reason"]})
                 continue
             if d["status"] == "ACTIVE":
@@ -792,18 +826,19 @@ def analyze(args: argparse.Namespace, strict: bool) -> tuple[list[dict], dict]:
 
     # ── Phase 2b: geo-secondary guardrail ────────────────────────────────────
     if idle_candidates:
-        LOG.log(f"=== Phase 2b: Geo-secondary check ({MAX_GUARD_WORKERS} parallel) ===")
+        LOG.log(f"=== Phase 2b: DR-member check ({MAX_GUARD_WORKERS} parallel) ===")
         survivors: list[dict] = []
         with ThreadPoolExecutor(max_workers=MAX_GUARD_WORKERS) as ex:
-            futs = {ex.submit(is_geo_secondary, d): d for d in idle_candidates}
+            futs = {ex.submit(is_dr_member, d): d for d in idle_candidates}
             for fut in as_completed(futs):
                 d = futs[fut]
-                sec = fut.result()
-                if sec is False:
+                member = fut.result()
+                if member is False:
                     survivors.append(d)
                     continue
-                reason = "GEO_SECONDARY" if sec is True else "DR_CHECK_FAILED"
-                detail = ("geo-replication/failover secondary" if sec is True
+                reason = "DR_MEMBER" if member is True else "DR_CHECK_FAILED"
+                detail = ("geo-replication / failover-group member (primary or secondary) — DR, excluded"
+                          if member is True
                           else "could not determine DR role — excluded (fail-safe)")
                 excluded.append({"id": d["id"], "name": d["name"], "server": d["server"],
                                  "sub_name": d["sub_name"], "skuName": d["skuName"],
@@ -819,7 +854,7 @@ def analyze(args: argparse.Namespace, strict: bool) -> tuple[list[dict], dict]:
         def scan_pool(pool: dict) -> dict:
             n = members.get(pool["id"].lower(), 0)
             sig = None if n == 0 else fetch_pool_signals(pool, start_iso, end_iso)
-            status, reason = classify_pool(n, sig)
+            status, reason = classify_pool(n, sig, min_cov)
             return {**pool, "members": n, "status": status, "reason": reason, "sig": sig}
 
         with ThreadPoolExecutor(max_workers=MAX_METRIC_WORKERS) as ex:
@@ -830,7 +865,7 @@ def analyze(args: argparse.Namespace, strict: bool) -> tuple[list[dict], dict]:
                      "sub_name": p["sub_name"], "subscriptionId": p["subscriptionId"],
                      "resourceGroup": p["resourceGroup"], "location": p["location"],
                      "skuName": p["skuName"], "tier": p["tier"]}
-            if p["status"] in ("NO_DATA", "METRICS_ERROR"):
+            if p["status"] in ("NO_DATA", "METRICS_ERROR", "INSUFFICIENT_DATA"):
                 excluded.append({**pbase, "reason": p["status"], "detail": f"pool: {p['reason']}"})
                 continue
             if p["status"] == "ACTIVE":
@@ -861,8 +896,9 @@ def analyze(args: argparse.Namespace, strict: bool) -> tuple[list[dict], dict]:
                 if sec is False:
                     survivors.append(p)
                     continue
-                reason = "GEO_SECONDARY" if sec is True else "DR_CHECK_FAILED"
-                detail = ("geo-replication/failover secondary pool" if sec is True
+                reason = "DR_MEMBER" if sec is True else "DR_CHECK_FAILED"
+                detail = ("geo-replication / failover-group member pool (primary or secondary) — DR, excluded"
+                          if sec is True
                           else "could not determine pool DR role — excluded (fail-safe)")
                 excluded.append({"id": p["id"], "name": p["name"], "server": p["server"],
                                  "sub_name": p["sub_name"], "subscriptionId": p["subscriptionId"],
